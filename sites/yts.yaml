@@ -1,0 +1,62 @@
+slug: yts
+name: YTS
+base_url: https://yts.mx
+enabled: true
+pacing:
+  max_concurrency: 2
+  min_interval_ms: 1000
+  timeout_secs: 15
+request:
+  method: GET
+  url: "{{base_url}}/api/v2/list_movies.json?query_term={{query_encoded}}"
+response:
+  format: json
+  items_path: data.movies
+  expand_path: torrents
+fields:
+  name:
+    selector: parent.title_long
+    transforms:
+      - trim
+  magnet_hash:
+    selector: hash
+    transforms:
+      - trim
+      - lowercase
+  size_in_bytes:
+    selector: size_bytes
+    transforms:
+      - parse_int
+  seeders:
+    selector: seeds
+    transforms:
+      - parse_int
+  leechers:
+    selector: peers
+    transforms:
+      - parse_int
+  published_at:
+    selector: date_uploaded_unix
+    transforms:
+      - parse_date: unix
+  canonical_url:
+    selector: url
+    from: parent
+    transforms:
+      - trim
+  category_raw:
+    selector: quality
+    transforms:
+      - trim
+      - lowercase
+  description:
+    selector: parent.summary
+    transforms:
+      - trim
+categories:
+  fallback: 2000
+  map:
+    "720p": 2040
+    "1080p": 2040
+    "2160p": 2045
+    "3d": 2060

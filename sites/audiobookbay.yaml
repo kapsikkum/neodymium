@@ -1,0 +1,60 @@
+slug: audiobookbay
+name: AudioBook Bay
+base_url: https://audiobookbay.lu
+enabled: true
+pacing:
+  max_concurrency: 1
+  min_interval_ms: 1200
+  timeout_secs: 20
+request:
+  method: GET
+  url: "{{base_url}}/?s={{query_plus}}"
+response:
+  format: html
+  item_selector: div.post
+  detail:
+    url_selector: div.postTitle h2 a@href
+    max_fetches: 15
+    delay_ms: 300
+fields:
+  name:
+    selector: div.postTitle h2 a
+    transforms:
+      - trim
+  canonical_url:
+    selector: div.postTitle h2 a@href
+    transforms:
+      - trim
+      - url_join
+  published_at:
+    selector: div.postContent p
+    transforms:
+      - regex:
+          pattern: "Posted:\\s*([0-9]{1,2}\\s+[A-Za-z]{3}\\s+[0-9]{4})"
+          group: 1
+      - trim
+      - parse_date: "%d %b %Y"
+  size_in_bytes:
+    selector: div.postContent
+    transforms:
+      - regex:
+          pattern: "File Size:\\s*([0-9.]+\\s*[KMGT]?i?B)"
+          group: 1
+      - parse_size
+  magnet_hash:
+    from: detail
+    selector: table.torrent_info
+    transforms:
+      - regex:
+          pattern: "Info Hash:\\s*([0-9a-fA-F]{40})"
+          group: 1
+      - lowercase
+  description:
+    from: detail
+    selector: div.desc
+    transforms:
+      - trim
+categories:
+  fallback: 3030
+  map:
+    audiobook: 3030

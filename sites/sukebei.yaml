@@ -1,0 +1,64 @@
+slug: sukebei
+name: Sukebei
+base_url: https://sukebei.nyaa.si
+enabled: true
+pacing:
+  max_concurrency: 2
+  min_interval_ms: 1000
+  timeout_secs: 15
+request:
+  method: GET
+  url: "{{base_url}}/?page=rss&q={{query_encoded}}&c=0_0&f=0"
+response:
+  format: rss
+  item_selector: item
+fields:
+  name:
+    selector: title
+    transforms:
+      - trim
+  magnet_hash:
+    selector: nyaa:infoHash
+    transforms:
+      - trim
+      - lowercase
+  size_in_bytes:
+    selector: nyaa:size
+    transforms:
+      - trim
+      - parse_size
+  seeders:
+    selector: nyaa:seeders
+    transforms:
+      - parse_int
+  leechers:
+    selector: nyaa:leechers
+    transforms:
+      - parse_int
+  published_at:
+    selector: pubDate
+    transforms:
+      - trim
+      - parse_date: rfc2822
+  canonical_url:
+    selector: guid
+    transforms:
+      - trim
+  category_raw:
+    selector: nyaa:categoryId
+    transforms:
+      - trim
+  description:
+    selector: description
+    transforms:
+      - trim
+categories:
+  fallback: 6000
+  map:
+    "1_1": 6070
+    "1_2": 6070
+    "1_3": 6070
+    "1_4": 6060
+    "1_5": 6070
+    "2_1": 6060
+    "2_2": 6040

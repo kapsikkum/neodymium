@@ -1,0 +1,68 @@
+slug: oxtorrent
+name: OxTorrent
+base_url: https://www.oxtorrent.co
+enabled: true
+pacing:
+  max_concurrency: 1
+  min_interval_ms: 1200
+  timeout_secs: 20
+request:
+  method: GET
+  url: "{{base_url}}/recherche/{{query_encoded}}"
+response:
+  format: html
+  item_selector: table.table tbody tr
+  detail:
+    url_selector: td:nth-child(1) a@href
+    max_fetches: 15
+    delay_ms: 300
+fields:
+  name:
+    selector: td:nth-child(1) a
+    transforms:
+      - trim
+  canonical_url:
+    selector: td:nth-child(1) a@href
+    transforms:
+      - trim
+      - url_join
+  size_in_bytes:
+    selector: td:nth-child(2)
+    transforms:
+      - trim
+      - parse_size
+  seeders:
+    selector: td:nth-child(3)
+    transforms:
+      - trim
+      - parse_int
+  leechers:
+    selector: td:nth-child(4)
+    transforms:
+      - trim
+      - parse_int
+  category_raw:
+    selector: td:nth-child(1) i@class
+    transforms:
+      - trim
+      - lowercase
+  magnet_url:
+    from: detail
+    selector: "a[href^='magnet:']@href"
+    transforms:
+      - trim
+  description:
+    from: detail
+    selector: div.torrent-detail
+    transforms:
+      - trim
+categories:
+  fallback: 8000
+  map:
+    films: 2000
+    series: 5000
+    musique: 3000
+    ebooks: 7020
+    logiciels: 4000
+    jeux-pc: 4050
+    jeux-consoles: 1000

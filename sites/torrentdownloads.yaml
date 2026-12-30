@@ -1,0 +1,68 @@
+slug: torrentdownloads
+name: TorrentDownloads
+base_url: https://www.torrentdownloads.pro
+enabled: true
+pacing:
+  max_concurrency: 2
+  min_interval_ms: 1000
+  timeout_secs: 15
+request:
+  method: GET
+  url: "{{base_url}}/rss.xml?type=search&search={{query_encoded}}"
+response:
+  format: rss
+  item_selector: item
+fields:
+  name:
+    selector: title
+    transforms:
+      - trim
+  magnet_hash:
+    selector: info_hash
+    transforms:
+      - trim
+      - lowercase
+  size_in_bytes:
+    selector: size
+    transforms:
+      - parse_int
+  seeders:
+    selector: seeders
+    transforms:
+      - parse_int
+  leechers:
+    selector: leechers
+    transforms:
+      - parse_int
+  published_at:
+    selector: pubDate
+    transforms:
+      - trim
+      - parse_date: rfc2822
+  canonical_url:
+    selector: link
+    transforms:
+      - trim
+      - url_join
+  category_raw:
+    selector: category
+    transforms:
+      - trim
+      - lowercase
+  description:
+    selector: description
+    transforms:
+      - trim
+categories:
+  fallback: 8000
+  map:
+    movies: 2000
+    tv shows: 5000
+    tv: 5000
+    music: 3000
+    games: 4050
+    software: 4000
+    anime: 5070
+    books: 7000
+    e-books: 7020
+    other: 8000

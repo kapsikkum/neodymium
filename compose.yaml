@@ -1,0 +1,68 @@
+services:
+  neodymium:
+    build: .
+    container_name: neodymium
+    restart: unless-stopped
+    ports:
+      - "4000:4000"
+      # Optional: expose UDP port if enabling the background DHT crawler
+      # - "6881:6881/udp"
+    environment:
+      NEODYMIUM_DATA_DIR: /data
+      PORT: "4000"
+      # Optional non-interactive first-boot admin bootstrap (ignored if a user already exists):
+      # NEODYMIUM_ADMIN_USER: admin
+      # NEODYMIUM_ADMIN_PASSWORD: change-me-strong-password
+      #
+      # Optional split-disk overrides (override paths inside /data):
+      # DB_DIR: /mnt/ssd/neodymium-db
+      # INDEX_DIR: /mnt/ssd/neodymium-index
+      # SITES_DIR: /mnt/hdd/neodymium-sites
+      # BACKUP_DIR: /mnt/nas/neodymium-backups
+      #
+      # Optional DHT socket binding (crawler itself is disabled by default in UI/DB settings):
+      # DHT_PORT: "6881"
+      # DHT_BIND_IP: "0.0.0.0"
+      #
+      # Optional logging filter:
+      # RUST_LOG: "neodymium=info,tower_http=info"
+    volumes:
+      - ./data:/data
+      # Split-disk mount examples (pair with DB_DIR/INDEX_DIR/SITES_DIR/BACKUP_DIR above):
+      # - /mnt/ssd/neodymium-db:/mnt/ssd/neodymium-db
+      # - /mnt/ssd/neodymium-index:/mnt/ssd/neodymium-index
+      # - /mnt/hdd/neodymium-sites:/mnt/hdd/neodymium-sites
+      # - /mnt/nas/neodymium-backups:/mnt/nas/neodymium-backups
+    #
+    # Optional VPN routing through a Gluetun container:
+    # 1. Remove `ports:` from `neodymium` and move `4000:4000` (and optional `6881:6881/udp`) to `gluetun`.
+    # 2. Uncomment `network_mode: "service:gluetun"` and `depends_on: [gluetun]`.
+    # network_mode: "service:gluetun"
+    # depends_on:
+    #   - gluetun
+
+  # Optional FlareSolverr sidecar for Cloudflare-protected YAML sites (configure URL in Admin -> Settings):
+  # flaresolverr:
+  #   image: ghcr.io/flaresolverr/flaresolverr:latest
+  #   container_name: flaresolverr
+  #   restart: unless-stopped
+  #   environment:
+  #     LOG_LEVEL: info
+  #   ports:
+  #     - "8191:8191"
+
+  # Optional Gluetun VPN sidecar example:
+  # gluetun:
+  #   image: qmcgaw/gluetun:latest
+  #   container_name: gluetun
+  #   cap_add:
+  #     - NET_ADMIN
+  #   devices:
+  #     - /dev/net/tun:/dev/net/tun
+  #   ports:
+  #     - "4000:4000"
+  #     - "6881:6881/udp"
+  #   environment:
+  #     VPN_SERVICE_PROVIDER: custom
+  #     VPN_TYPE: wireguard
+  #   restart: unless-stopped

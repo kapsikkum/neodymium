@@ -1,0 +1,105 @@
+slug: thepiratebay
+name: The Pirate Bay
+base_url: https://apibay.org
+enabled: true
+pacing:
+  max_concurrency: 2
+  min_interval_ms: 1000
+  timeout_secs: 15
+request:
+  method: GET
+  url: "{{base_url}}/q.php?q={{query_encoded}}"
+response:
+  format: json
+fields:
+  name:
+    selector: name
+    transforms:
+      - trim
+  magnet_hash:
+    selector: info_hash
+    transforms:
+      - trim
+      - lowercase
+  size_in_bytes:
+    selector: size
+    transforms:
+      - parse_int
+  seeders:
+    selector: seeders
+    transforms:
+      - parse_int
+  leechers:
+    selector: leechers
+    transforms:
+      - parse_int
+  published_at:
+    selector: added
+    transforms:
+      - parse_date: unix
+  canonical_url:
+    selector: id
+    transforms:
+      - trim
+      - prefix: "https://thepiratebay.org/description.php?id="
+  category_raw:
+    selector: category
+    transforms:
+      - trim
+categories:
+  fallback: 8000
+  map:
+    "100": 3000
+    "101": 3010
+    "102": 3030
+    "103": 3050
+    "104": 3040
+    "199": 3050
+    "200": 2000
+    "201": 2000
+    "202": 2070
+    "203": 3020
+    "204": 2020
+    "205": 5000
+    "206": 2020
+    "207": 2040
+    "208": 5040
+    "209": 2060
+    "210": 2020
+    "211": 2045
+    "212": 5045
+    "299": 2020
+    "300": 4000
+    "301": 4010
+    "302": 4030
+    "303": 4040
+    "304": 4040
+    "305": 4060
+    "306": 4070
+    "399": 4000
+    "400": 4050
+    "401": 4050
+    "402": 4030
+    "403": 1080
+    "404": 1040
+    "405": 1030
+    "406": 1040
+    "407": 4060
+    "408": 4070
+    "499": 4050
+    "500": 6000
+    "501": 6000
+    "502": 6010
+    "503": 6060
+    "504": 6050
+    "505": 6040
+    "506": 6060
+    "507": 6045
+    "599": 6070
+    "600": 7000
+    "601": 7020
+    "602": 7030
+    "603": 7050
+    "604": 7050
+    "605": 7050
+    "699": 8010

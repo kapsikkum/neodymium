@@ -1,0 +1,74 @@
+slug: nyaa
+name: Nyaa
+base_url: https://nyaa.si
+enabled: true
+pacing:
+  max_concurrency: 2
+  min_interval_ms: 1000
+  timeout_secs: 15
+request:
+  method: GET
+  url: "{{base_url}}/?page=rss&q={{query_encoded}}&c=0_0&f=0"
+response:
+  format: rss
+  item_selector: item
+fields:
+  name:
+    selector: title
+    transforms:
+      - trim
+  magnet_hash:
+    selector: nyaa:infoHash
+    transforms:
+      - trim
+      - lowercase
+  size_in_bytes:
+    selector: nyaa:size
+    transforms:
+      - trim
+      - parse_size
+  seeders:
+    selector: nyaa:seeders
+    transforms:
+      - parse_int
+  leechers:
+    selector: nyaa:leechers
+    transforms:
+      - parse_int
+  published_at:
+    selector: pubDate
+    transforms:
+      - trim
+      - parse_date: rfc2822
+  canonical_url:
+    selector: guid
+    transforms:
+      - trim
+  category_raw:
+    selector: nyaa:categoryId
+    transforms:
+      - trim
+  description:
+    selector: description
+    transforms:
+      - trim
+categories:
+  fallback: 5070
+  map:
+    "1_1": 5070
+    "1_2": 5070
+    "1_3": 5070
+    "1_4": 5070
+    "2_1": 3040
+    "2_2": 3010
+    "3_1": 7030
+    "3_2": 7030
+    "3_3": 7030
+    "4_1": 5020
+    "4_2": 5020
+    "4_3": 5020
+    "4_4": 5020
+    "5_1": 7050
+    "5_2": 8010
+    "6_1": 4050
+    "6_2": 4000

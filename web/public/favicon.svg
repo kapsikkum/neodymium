@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="f-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#172030"/>
+      <stop offset="1" stop-color="#0a0e15"/>
+    </linearGradient>
+    <linearGradient id="f-top" x1="10" y1="14" x2="54" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#eef2f6"/>
+      <stop offset="0.48" stop-color="#c3ccd6"/>
+      <stop offset="1" stop-color="#8c96a3"/>
+    </linearGradient>
+    <linearGradient id="f-front" x1="6" y1="26" x2="40" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#c2cbd5"/>
+      <stop offset="0.42" stop-color="#9aa3b0"/>
+      <stop offset="1" stop-color="#6b7480"/>
+    </linearGradient>
+    <linearGradient id="f-side" x1="40" y1="30" x2="60" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#757f8c"/>
+      <stop offset="1" stop-color="#333942"/>
+    </linearGradient>
+    <linearGradient id="f-rust" x1="30" y1="34" x2="49" y2="55" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#e07224"/>
+      <stop offset="0.48" stop-color="#b34513"/>
+      <stop offset="1" stop-color="#6b2308"/>
+    </linearGradient>
+    <linearGradient id="f-core" x1="34" y1="38" x2="45" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3c4048"/>
+      <stop offset="0.55" stop-color="#24262b"/>
+      <stop offset="1" stop-color="#141519"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="62" height="62" rx="12" fill="url(#f-bg)" stroke="#495466" stroke-width="2"/>
+  <ellipse cx="32" cy="48" rx="22" ry="7" fill="#000000" opacity="0.45"/>
+  <!-- Top brushed nickel face -->
+  <polygon points="7,27 25,13 57,26 39,40" fill="url(#f-top)" stroke="#eef2f6" stroke-width="0.6" stroke-linejoin="round"/>
+  <!-- Subtle brushed sheen lines on top -->
+  <g stroke="#ffffff" stroke-opacity="0.34" stroke-width="0.7" stroke-linecap="round">
+    <line x1="16" y1="22" x2="45" y2="33"/>
+    <line x1="21" y1="18" x2="50" y2="29"/>
+    <line x1="12" y1="25" x2="36" y2="35"/>
+  </g>
+  <!-- Left front beveled nickel face -->
+  <polygon points="7,27 39,40 39,53 7,39" fill="url(#f-front)" stroke="#4b5461" stroke-width="0.6" stroke-linejoin="round"/>
+  <!-- Right side shadow face -->
+  <polygon points="39,40 57,26 57,39 39,53" fill="url(#f-side)" stroke="#242930" stroke-width="0.6" stroke-linejoin="round"/>
+  <!-- Bright top ridge bevel -->
+  <polyline points="7,27 39,40 57,26" fill="none" stroke="#f5f8fb" stroke-width="1.2" stroke-linejoin="round" stroke-opacity="0.9"/>
+  <line x1="7" y1="27" x2="25" y2="13" stroke="#ffffff" stroke-width="0.9" stroke-opacity="0.65"/>
+  <!-- Chipped rusted front-bottom-right corner -->
+  <path d="M29,36 L34,34.5 L38,34 L43,32.5 L48,33 L46,37 L48.5,39.5 L46.5,43.5 L44.5,46 L42.5,50 L39,53 L35.5,50.5 L33.5,46 L31.5,42.5 L32,38.5 Z" fill="url(#f-rust)" stroke="#6b2308" stroke-width="0.6" stroke-linejoin="round"/>
+  <!-- Brighter burnt oxide rim highlights -->
+  <path d="M31.5,36.2 L35,34.8 L39.5,34.5 L44,33.3" fill="none" stroke="#f08938" stroke-width="1" stroke-linecap="round" opacity="0.85"/>
+  <!-- Exposed dark charcoal sintered NdFeB core -->
+  <path d="M33.5,38.5 L38.5,36.8 L44.5,37.8 L43.2,43.2 L40.5,49.5 L37.8,48.2 L35.2,43.5 Z" fill="url(#f-core)" stroke="#5b1e07" stroke-width="0.6" stroke-linejoin="round"/>
+  <!-- Core fracture plane -->
+  <polygon points="35.4,39.4 39.2,37.8 42.6,39.2 38.8,41.6" fill="#434750" opacity="0.9"/>
+  <polygon points="38.8,41.6 42.6,39.2 41.2,45.8 39.2,48.4" fill="#181a1f" opacity="0.95"/>
+  <!-- Rust specks -->
+  <circle cx="29.5" cy="37.2" r="0.9" fill="#e07224"/>
+  <circle cx="48.5" cy="34.8" r="0.8" fill="#b34513"/>
+  <circle cx="32.5" cy="46.2" r="0.8" fill="#e07224"/>
+</svg>

@@ -1,0 +1,57 @@
+slug: eztv
+name: EZTV
+base_url: https://eztvx.to
+enabled: true
+pacing:
+  max_concurrency: 2
+  min_interval_ms: 1000
+  timeout_secs: 15
+request:
+  method: GET
+  url: "{{base_url}}/search/{{query_encoded}}"
+response:
+  format: html
+  item_selector: tr.forum_header_border
+fields:
+  name:
+    selector: a.epinfo
+    transforms:
+      - trim
+  magnet_url:
+    selector: a.magnet@href
+    transforms:
+      - trim
+  size_in_bytes:
+    selector: td:nth-child(4)
+    transforms:
+      - trim
+      - parse_size
+  seeders:
+    selector: td:nth-child(6)
+    transforms:
+      - trim
+      - parse_int
+  published_at:
+    selector: td:nth-child(5)
+    transforms:
+      - trim
+      - parse_date: relative
+  canonical_url:
+    selector: a.epinfo@href
+    transforms:
+      - trim
+      - url_join
+  category_raw:
+    selector: a.epinfo
+    transforms:
+      - lowercase
+      - regex:
+          pattern: "(2160p|1080p|720p|480p)"
+          group: 1
+categories:
+  fallback: 5000
+  map:
+    "2160p": 5045
+    "1080p": 5040
+    "720p": 5040
+    "480p": 5030
