@@ -1,5 +1,5 @@
-use argon2::password_hash::rand_core::OsRng;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Params, Version};
 
 use super::AuthError;
@@ -29,10 +29,9 @@ pub fn hash_password(password: &str) -> Result<String, AuthError> {
     let params =
         Params::new(19_456, 2, 1, None).map_err(|err| AuthError::PasswordHash(err.to_string()))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let salt = SaltString::generate(&mut OsRng);
 
     argon2
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map(|ph| ph.to_string())
         .map_err(|err| AuthError::PasswordHash(err.to_string()))
 }

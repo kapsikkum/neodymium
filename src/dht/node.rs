@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rand::RngCore;
+use rand::Rng;
 use thiserror::Error;
 use tokio::net::UdpSocket;
 use tokio::sync::{oneshot, watch};
@@ -196,7 +196,7 @@ impl DhtNode {
         query_timeout: Duration,
     ) -> Self {
         let mut node_id = [0u8; NODE_ID_LEN];
-        rand::thread_rng().fill_bytes(&mut node_id);
+        rand::rng().fill_bytes(&mut node_id);
         Self {
             node_id,
             transport,

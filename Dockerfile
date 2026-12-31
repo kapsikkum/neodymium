@@ -1,5 +1,5 @@
 FROM node:26-slim AS web-builder
-RUN corepack enable && corepack prepare pnpm@12 --activate
+RUN npm install -g pnpm@12
 WORKDIR /app/web
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile

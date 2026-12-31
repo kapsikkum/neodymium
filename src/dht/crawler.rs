@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use rand::seq::SliceRandom;
-use rand::RngCore;
+use rand::Rng;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{watch, Semaphore};
@@ -425,7 +425,7 @@ async fn fetch_metadata_single_peer(
     let _ = stream.set_linger(Some(Duration::ZERO));
 
     let mut peer_id = [0u8; 20];
-    rand::thread_rng().fill_bytes(&mut peer_id);
+    rand::rng().fill_bytes(&mut peer_id);
     let handshake = peer_wire::encode_handshake(info_hash, peer_id);
     stream.write_all(&handshake).await?;
     stream.flush().await?;
@@ -746,7 +746,7 @@ fn spawn_crawler_with_queue(
                             sample_tasks.spawn(async move {
                                 let _guard = ActiveNodeGuard { set: a, addr };
                                 let mut target = [0u8; NODE_ID_LEN];
-                                rand::thread_rng().fill_bytes(&mut target);
+                                rand::rng().fill_bytes(&mut target);
                                 let res = n.send_query(addr, QueryKind::FindNode { target }).await;
                                 let now = Utc::now().timestamp().max(0) as u64;
                                 if let Ok(mut tbl) = t.lock() {
@@ -782,7 +782,7 @@ fn spawn_crawler_with_queue(
                             sample_tasks.spawn(async move {
                                 let _guard = ActiveNodeGuard { set: active, addr };
                                 let mut target = [0u8; NODE_ID_LEN];
-                                rand::thread_rng().fill_bytes(&mut target);
+                                rand::rng().fill_bytes(&mut target);
                                 let res = n
                                     .send_query(addr, QueryKind::SampleInfohashes { target })
                                     .await;
@@ -1173,7 +1173,7 @@ async fn triage_samples(
     stats: &Arc<DhtStats>,
     max_fetches: u32,
 ) {
-    samples.shuffle(&mut rand::thread_rng());
+    samples.shuffle(&mut rand::rng());
     samples.truncate(SAMPLES_PER_RESPONSE);
 
     let mut fresh = Vec::new();
