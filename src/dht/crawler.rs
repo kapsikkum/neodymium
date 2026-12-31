@@ -41,6 +41,7 @@ pub const BACKPRESSURE_QUEUE_MULTIPLIER: usize = 25;
 pub const SEEN_RING_CAPACITY_PER_GEN: usize = 100_000;
 const SAMPLES_PER_RESPONSE: usize = 8;
 const MAX_PEERS_TO_RACE: usize = 4;
+const MAX_CONCURRENT_PEERS_PER_HASH: usize = 2;
 const INDEX_BATCH_SIZE: usize = 50;
 const INDEX_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -64,6 +65,16 @@ const SEEN_FLAG_SKIPPED: u8 = 0x08;
 pub struct QueuedHash {
     pub info_hash: [u8; INFO_HASH_LEN],
     pub source_node: Option<SocketAddr>,
+}
+
+struct AbortHandles(Vec<tokio::task::AbortHandle>);
+
+impl Drop for AbortHandles {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
 }
 
 struct ActiveNodeGuard {
@@ -178,6 +189,7 @@ pub async fn find_peers_for_hash(
                 let now = Utc::now().timestamp().max(0) as u64;
                 if let Some(tbl_arc) = table {
                     if let Ok(mut tbl) = tbl_arc.lock() {
+                        tbl.mark_verified(src, now);
                         for n in &resp.nodes {
                             tbl.insert_discovered(n.addr, Some(n.id), now);
                         }
@@ -213,6 +225,7 @@ pub async fn find_peers_for_hash(
                     let now = Utc::now().timestamp().max(0) as u64;
                     if let Some(tbl_arc) = table {
                         if let Ok(mut tbl) = tbl_arc.lock() {
+                            tbl.mark_verified(addr, now);
                             for n in &resp.nodes {
                                 tbl.insert_discovered(n.addr, Some(n.id), now);
                             }
@@ -246,6 +259,7 @@ pub async fn find_peers_for_hash(
                     let now = Utc::now().timestamp().max(0) as u64;
                     if let Some(tbl_arc) = table {
                         if let Ok(mut tbl) = tbl_arc.lock() {
+                            tbl.mark_verified(addr, now);
                             for n in &resp.nodes {
                                 tbl.insert_discovered(n.addr, Some(n.id), now);
                             }
@@ -324,6 +338,80 @@ pub async fn scrape_swarm_on_nodes(
     }
 }
 
+/// Perform bounded concurrent `get_peers(scrape: 1)` queries across `nodes`, merging BEP 33
+/// Bloom filters under a single hard deadline.
+pub async fn scrape_swarm_concurrent(
+    node: &Arc<DhtNode>,
+    info_hash: [u8; INFO_HASH_LEN],
+    nodes: &[SocketAddr],
+    deadline: Instant,
+) -> SwarmScrapeOutcome {
+    if nodes.is_empty() || Instant::now() >= deadline {
+        return SwarmScrapeOutcome::default();
+    }
+
+    let dl = tokio::time::Instant::from_std(deadline);
+    let mut set = JoinSet::new();
+    for &addr in nodes {
+        let n = Arc::clone(node);
+        set.spawn(async move {
+            tokio::time::timeout_at(
+                dl,
+                n.send_query(
+                    addr,
+                    QueryKind::GetPeers {
+                        info_hash,
+                        scrape: true,
+                    },
+                ),
+            )
+            .await
+        });
+    }
+
+    let mut seen_peers = HashSet::new();
+    let mut peers = Vec::new();
+    let mut merged_sd: Option<BloomFilter> = None;
+    let mut merged_pe: Option<BloomFilter> = None;
+
+    let timed_out = tokio::time::timeout_at(dl, async {
+        while let Some(joined) = set.join_next().await {
+            let Ok(Ok(Ok(resp))) = joined else {
+                continue;
+            };
+            for p in resp.values {
+                if seen_peers.insert(p) {
+                    peers.push(p);
+                }
+            }
+            if let Some(bf) = resp.bfsd {
+                match &mut merged_sd {
+                    Some(acc) => acc.merge(&bf),
+                    None => merged_sd = Some(bf),
+                }
+            }
+            if let Some(bf) = resp.bfpe {
+                match &mut merged_pe {
+                    Some(acc) => acc.merge(&bf),
+                    None => merged_pe = Some(bf),
+                }
+            }
+        }
+    })
+    .await
+    .is_err();
+
+    if timed_out {
+        set.abort_all();
+    }
+
+    SwarmScrapeOutcome {
+        peers,
+        seeders: merged_sd.map(|b| b.estimate_count()),
+        leechers: merged_pe.map(|b| b.estimate_count()),
+    }
+}
+
 /// Resolve public bootstrap router addresses using `resolve_and_validate_host`.
 pub async fn resolve_bootstrap_routers() -> Vec<SocketAddr> {
     let mut out = Vec::new();
@@ -339,10 +427,11 @@ pub async fn resolve_bootstrap_routers() -> Vec<SocketAddr> {
     out
 }
 
-/// Race BEP 3/9/10 metadata fetches across up to 3 globally-routable peers.
+/// Race BEP 3/9/10 metadata fetches across up to 4 globally-routable peers.
 ///
-/// Each attempt acquires a permit from `semaphore` (if supplied) so global TCP concurrency never
-/// exceeds `max_fetches`, and applies `SO_LINGER(0)` to release router conntrack immediately.
+/// Acquires at most 1 permit from `semaphore` (if supplied) for the entire infohash fetch and
+/// limits concurrent TCP attempts per infohash to avoid permit starvation when `max_fetches < 4`.
+/// Applies `SO_LINGER(0)` to release router conntrack immediately.
 pub async fn fetch_metadata_from_peers(
     info_hash: [u8; INFO_HASH_LEN],
     peers: Vec<SocketAddr>,
@@ -351,7 +440,7 @@ pub async fn fetch_metadata_from_peers(
     connect_timeout: Duration,
     total_timeout: Duration,
 ) -> Option<Vec<u8>> {
-    let targets: Vec<SocketAddr> = peers
+    let mut targets: VecDeque<SocketAddr> = peers
         .into_iter()
         .filter(|a| a.port() != 0 && is_globally_routable_ip(a.ip()))
         .take(MAX_PEERS_TO_RACE)
@@ -361,33 +450,20 @@ pub async fn fetch_metadata_from_peers(
     }
 
     let deadline = tokio::time::Instant::now() + total_timeout;
+    let _permit = match semaphore {
+        Some(s) => match tokio::time::timeout_at(deadline, s.acquire_owned()).await {
+            Ok(Ok(p)) => Some(p),
+            _ => return None,
+        },
+        None => None,
+    };
+
     let mut set = JoinSet::new();
-    for peer in targets {
-        let sem = semaphore.clone();
-        let st = stats.clone();
+    let spawn_next = |set: &mut JoinSet<Option<Vec<u8>>>, peer: SocketAddr| {
+        if let Some(ref s) = stats {
+            s.record_peer_contact(peer.ip());
+        }
         set.spawn(async move {
-            let _permit = match sem {
-                Some(s) => match tokio::time::timeout_at(deadline, s.acquire_owned()).await {
-                    Ok(Ok(p)) => Some(p),
-                    _ => return None,
-                },
-                None => None,
-            };
-            struct ActiveFetchGuard(Option<Arc<DhtStats>>);
-            impl Drop for ActiveFetchGuard {
-                fn drop(&mut self) {
-                    if let Some(ref s) = self.0 {
-                        s.dec_active_fetches();
-                    }
-                }
-            }
-            let _fetch_guard = if let Some(ref s) = st {
-                s.inc_active_fetches();
-                s.record_peer_contact(peer.ip());
-                ActiveFetchGuard(Some(Arc::clone(s)))
-            } else {
-                ActiveFetchGuard(None)
-            };
             tokio::time::timeout_at(
                 deadline,
                 fetch_metadata_single_peer(info_hash, peer, connect_timeout),
@@ -396,12 +472,22 @@ pub async fn fetch_metadata_from_peers(
             .ok()
             .and_then(Result::ok)
         });
+    };
+
+    while set.len() < MAX_CONCURRENT_PEERS_PER_HASH {
+        let Some(peer) = targets.pop_front() else {
+            break;
+        };
+        spawn_next(&mut set, peer);
     }
 
     while let Some(joined) = set.join_next().await {
         if let Ok(Some(raw_info)) = joined {
             set.abort_all();
             return Some(raw_info);
+        }
+        if let Some(next_peer) = targets.pop_front() {
+            spawn_next(&mut set, next_peer);
         }
     }
     None
@@ -526,9 +612,11 @@ fn spawn_crawler_with_queue(
     let (index_tx, mut index_rx) = tokio::sync::mpsc::channel::<PendingIndexed>(256);
     let (seen_tx, mut seen_rx) = tokio::sync::mpsc::channel::<(String, i64, u8)>(512);
 
+    let stats_gen = stats.current_generation();
     let recv_handle = node.spawn_recv_loop(shutdown.clone());
 
     tokio::spawn(async move {
+        let mut abort_guard = AbortHandles(vec![recv_handle.abort_handle()]);
         let now_secs = Utc::now().timestamp().max(0) as u64;
         // Load persisted nodes + initial custom banned keywords + DHT source ID.
         let (saved_nodes, kw_raw, dht_source_id) = store
@@ -656,6 +744,7 @@ fn spawn_crawler_with_queue(
                 }
             }
         });
+        abort_guard.0.push(indexer_handle.abort_handle());
 
         // Sampler + Triage loop.
         let s_node = Arc::clone(&node);
@@ -752,6 +841,7 @@ fn spawn_crawler_with_queue(
                                 if let Ok(mut tbl) = t.lock() {
                                     match res {
                                         Ok(resp) => {
+                                            tbl.mark_verified(addr, now);
                                             for node_info in resp.nodes {
                                                 tbl.insert_discovered(node_info.addr, Some(node_info.id), now);
                                             }
@@ -830,6 +920,7 @@ fn spawn_crawler_with_queue(
             }
             sample_tasks.abort_all();
         });
+        abort_guard.0.push(sampler_handle.abort_handle());
 
         // Metadata Fetcher dispatcher (bounded globally by Semaphore(max_fetches)).
         let f_node = Arc::clone(&node);
@@ -931,20 +1022,46 @@ fn spawn_crawler_with_queue(
                                     );
                                 }
 
+                                let _fetch_permit = match sem.acquire_owned().await {
+                                    Ok(p) => p,
+                                    Err(_) => return,
+                                };
+                                struct ActiveFetchGuard {
+                                    stats: Arc<DhtStats>,
+                                    generation: u64,
+                                    active: bool,
+                                }
+                                impl Drop for ActiveFetchGuard {
+                                    fn drop(&mut self) {
+                                        if self.active {
+                                            self.stats.dec_active_fetches_for_gen(self.generation);
+                                        }
+                                    }
+                                }
+                                let active = st.inc_active_fetches_for_gen(stats_gen);
+                                let _fetch_guard = ActiveFetchGuard {
+                                    stats: Arc::clone(&st),
+                                    generation: stats_gen,
+                                    active,
+                                };
                                 let Some(raw_info) = fetch_metadata_from_peers(
                                     info_hash,
                                     peers,
-                                    Some(sem),
+                                    None,
                                     Some(Arc::clone(&st)),
                                     TCP_CONNECT_TIMEOUT,
                                     TCP_TOTAL_TIMEOUT,
                                 )
                                 .await
                                 else {
+                                    drop(_fetch_guard);
+                                    drop(_fetch_permit);
                                     st.inc_metadata_timeouts();
                                     let _ = sn_tx.send((hash_hex, now, SEEN_FLAG_CHECKED)).await;
                                     return;
                                 };
+                                drop(_fetch_guard);
+                                drop(_fetch_permit);
 
                                 let parsed = match info::parse_info_bytes(&raw_info) {
                                     Ok(p) => p,
@@ -1031,6 +1148,7 @@ fn spawn_crawler_with_queue(
             }
             in_flight.abort_all();
         });
+        abort_guard.0.push(fetcher_handle.abort_handle());
 
         // Periodic BEP 33 swarm scrape, telemetry log, & custom keyword reload loop.
         let sc_node = Arc::clone(&node);
@@ -1042,6 +1160,22 @@ fn spawn_crawler_with_queue(
         let mut sc_shutdown = shutdown.clone();
         let skip_scrape = config.skip_periodic_scrape;
         let maintenance_handle = tokio::spawn(async move {
+            struct ActiveScrapeGuard(Option<tokio::task::JoinHandle<()>>);
+
+            impl ActiveScrapeGuard {
+                fn abort_and_clear(&mut self) {
+                    if let Some(handle) = self.0.take() {
+                        handle.abort();
+                    }
+                }
+            }
+
+            impl Drop for ActiveScrapeGuard {
+                fn drop(&mut self) {
+                    self.abort_and_clear();
+                }
+            }
+
             let mut kw_tick = tokio::time::interval(KEYWORDS_REFRESH_INTERVAL);
             kw_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             kw_tick.tick().await;
@@ -1051,11 +1185,13 @@ fn spawn_crawler_with_queue(
             let mut scrape_tick = tokio::time::interval(SCRAPE_INTERVAL);
             scrape_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             scrape_tick.tick().await;
+            let mut active_scrape = ActiveScrapeGuard(None);
 
             loop {
                 tokio::select! {
                     changed = sc_shutdown.changed() => {
                         if changed.is_err() || *sc_shutdown.borrow() {
+                            active_scrape.abort_and_clear();
                             break;
                         }
                     }
@@ -1085,62 +1221,81 @@ fn spawn_crawler_with_queue(
                         }
                     }
                     _ = scrape_tick.tick(), if !skip_scrape => {
-                        let targets = sc_store
-                            .blocking(|s| {
-                                let mut out = Vec::new();
-                                for guard in s.keyspaces().latest_dht.iter().take(SCRAPE_LATEST_LIMIT) {
-                                    let Ok(id_bytes) = guard.value() else { continue };
-                                    let Some(id) = decode_u64(&id_bytes) else { continue };
-                                    if let Ok(Some(rec)) = torrents::get_torrent(&s, id) {
-                                        out.push((rec.id, rec.magnet_hash));
+                        if active_scrape
+                            .0
+                            .as_ref()
+                            .is_some_and(|handle| !handle.is_finished())
+                        {
+                            continue;
+                        }
+                        active_scrape.0 = None;
+
+                        let task_node = Arc::clone(&sc_node);
+                        let task_table = Arc::clone(&sc_table);
+                        let task_store = sc_store.clone();
+                        let mut task_shutdown = sc_shutdown.clone();
+                        active_scrape.0 = Some(tokio::spawn(async move {
+                            let targets = tokio::select! {
+                                _ = task_shutdown.wait_for(|done| *done) => return,
+                                res = task_store.blocking(|s| {
+                                    let mut out = Vec::new();
+                                    for guard in s.keyspaces().latest_dht.iter().take(SCRAPE_LATEST_LIMIT) {
+                                        let Ok(id_bytes) = guard.value() else { continue };
+                                        let Some(id) = decode_u64(&id_bytes) else { continue };
+                                        if let Ok(Some(rec)) = torrents::get_torrent(&s, id) {
+                                            out.push((rec.id, rec.magnet_hash));
+                                        }
+                                    }
+                                    Ok(out)
+                                }) => res.unwrap_or_default(),
+                            };
+
+                            for (id, hash_hex) in targets {
+                                if *task_shutdown.borrow() {
+                                    break;
+                                }
+                                let Ok(raw) = hex::decode(&hash_hex) else { continue };
+                                let Ok(info_hash) = <[u8; INFO_HASH_LEN]>::try_from(raw.as_slice()) else {
+                                    continue;
+                                };
+                                let nodes = task_table
+                                    .lock()
+                                    .map(|t| t.pick_bootstrap_candidates(3))
+                                    .unwrap_or_default();
+                                if nodes.is_empty() {
+                                    break;
+                                }
+                                let outcome = tokio::select! {
+                                    _ = task_shutdown.wait_for(|done| *done) => break,
+                                    outcome = scrape_swarm_on_nodes(
+                                        &task_node,
+                                        info_hash,
+                                        &nodes,
+                                        Instant::now() + Duration::from_secs(4),
+                                    ) => outcome,
+                                };
+                                if outcome.seeders.is_some() || outcome.leechers.is_some() {
+                                    tokio::select! {
+                                        _ = task_shutdown.wait_for(|done| *done) => break,
+                                        _ = task_store.blocking(move |s| {
+                                            torrents::apply_scrape_update(
+                                                &s,
+                                                id,
+                                                outcome.seeders,
+                                                outcome.leechers,
+                                                None,
+                                                "dht-bep33-scrape",
+                                            )
+                                        }) => {}
                                     }
                                 }
-                                Ok(out)
-                            })
-                            .await
-                            .unwrap_or_default();
-
-                        for (id, hash_hex) in targets {
-                            if *sc_shutdown.borrow() {
-                                break;
                             }
-                            let Ok(raw) = hex::decode(&hash_hex) else { continue };
-                            let Ok(info_hash) = <[u8; INFO_HASH_LEN]>::try_from(raw.as_slice()) else {
-                                continue;
-                            };
-                            let nodes = sc_table
-                                .lock()
-                                .map(|t| t.pick_bootstrap_candidates(3))
-                                .unwrap_or_default();
-                            if nodes.is_empty() {
-                                break;
-                            }
-                            let outcome = scrape_swarm_on_nodes(
-                                &sc_node,
-                                info_hash,
-                                &nodes,
-                                Instant::now() + Duration::from_secs(4),
-                            )
-                            .await;
-                            if outcome.seeders.is_some() || outcome.leechers.is_some() {
-                                let _ = sc_store
-                                    .blocking(move |s| {
-                                        torrents::apply_scrape_update(
-                                            &s,
-                                            id,
-                                            outcome.seeders,
-                                            outcome.leechers,
-                                            None,
-                                            "dht-bep33-scrape",
-                                        )
-                                    })
-                                    .await;
-                            }
-                        }
+                        }));
                     }
                 }
             }
         });
+        abort_guard.0.push(maintenance_handle.abort_handle());
 
         let mut end_shutdown = shutdown;
         let _ = end_shutdown.wait_for(|done| *done).await;

@@ -7,6 +7,8 @@ use tokio::time::{sleep_until, Instant};
 
 use crate::sites::schema::PacingConfig;
 
+const MAX_MIN_INTERVAL_MS: u64 = 60_000;
+
 struct SiteState {
     max_concurrency: usize,
     semaphore: Arc<Semaphore>,
@@ -30,7 +32,7 @@ impl SitePacer {
     /// Dropping or cancelling the returned future or permit releases the semaphore automatically.
     pub async fn acquire(&self, slug: &str, pacing: &PacingConfig) -> OwnedSemaphorePermit {
         let max_concurrency = pacing.max_concurrency.max(1);
-        let min_interval = Duration::from_millis(pacing.min_interval_ms);
+        let min_interval = Duration::from_millis(pacing.min_interval_ms.min(MAX_MIN_INTERVAL_MS));
         let state = self.get_or_update_state(slug, max_concurrency);
 
         let permit = state
@@ -49,7 +51,7 @@ impl SitePacer {
                 } else {
                     now
                 };
-                *next_allowed = start + min_interval;
+                *next_allowed = start.checked_add(min_interval).unwrap_or(start);
                 start
             };
             if target > Instant::now() {

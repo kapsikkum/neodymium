@@ -2,9 +2,11 @@
   import { onMount } from 'svelte';
   import Icon from '../../components/Icon.svelte';
   import { apiDownloadBlob, apiFetch, ApiError } from '../../lib/api';
+  import { applyAuthStatus, authState, clearSession } from '../../lib/auth.svelte';
   import { formatBytes, formatNumber } from '../../lib/format';
+  import { navigate } from '../../lib/router.svelte';
   import { pushToast } from '../../lib/toast.svelte';
-  import type { AdminStorageResponse, RestoreStats } from '../../lib/types';
+  import type { AdminStorageResponse, AuthStatusResponse, RestoreStats } from '../../lib/types';
 
   interface Props {
     onSourcesChanged?: () => void;
@@ -76,6 +78,26 @@
       confirmRestore = false;
       selectedFile = null;
       if (fileInputEl) fileInputEl.value = '';
+      if (stats.users > 0) {
+        try {
+          const status = await apiFetch<AuthStatusResponse>('/api/v1/auth/status', {
+            skipAuthRedirect: true,
+          });
+          applyAuthStatus(status);
+        } catch {
+          // Keep existing auth state if status check fails.
+        }
+        if (authState.publicUi) {
+          clearSession();
+          navigate('/', { replace: true });
+          onSourcesChanged?.();
+          pushToast('Backup restored (including users). Sign in again for admin access.', 'ok');
+        } else {
+          clearSession('Backup restored (including users). Sign in again.');
+          navigate(authState.initialized ? '/login' : '/setup', { replace: true });
+        }
+        return;
+      }
       await loadStorage();
       onSourcesChanged?.();
       pushToast('Backup restored', 'ok');

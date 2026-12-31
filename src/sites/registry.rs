@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use rust_embed::RustEmbed;
 
@@ -28,7 +30,9 @@ struct RegistryInner {
     store: Store,
     sites_dir: PathBuf,
     builtin_slugs: HashSet<String>,
+    mutation_lock: Mutex<()>,
     sites: RwLock<HashMap<String, LoadedSite>>,
+    generation: AtomicU64,
 }
 
 /// Hot-reloadable registry managing embedded built-in and disk/DB custom site definitions.
@@ -93,7 +97,9 @@ impl SiteRegistry {
                 store,
                 sites_dir,
                 builtin_slugs,
+                mutation_lock: Mutex::new(()),
                 sites: RwLock::new(HashMap::new()),
+                generation: AtomicU64::new(0),
             }),
         };
 
@@ -101,9 +107,19 @@ impl SiteRegistry {
         Ok(registry)
     }
 
+    /// Return the monotonic revision counter incremented on every successful mutation or reload.
+    pub fn generation(&self) -> u64 {
+        self.inner.generation.load(Ordering::Acquire)
+    }
+
     /// Re-scan `sites_dir` for `.yaml`/`.yml` files, merge valid definitions into `Store`
     /// (preserving `enabled` flags for existing slugs), and rebuild the in-memory cache.
     pub fn reload_from_disk(&self) -> Result<usize, SiteError> {
+        let _mutation_guard = self
+            .inner
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         merge_dir_into_store(
             &self.inner.store,
             &self.inner.sites_dir,
@@ -149,12 +165,20 @@ impl SiteRegistry {
         yaml: &str,
         enabled: Option<bool>,
     ) -> Result<LoadedSite, SiteError> {
+        let _mutation_guard = self
+            .inner
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let def = SiteDefinition::from_yaml(yaml)?;
         let existing = self.inner.store.get_source_by_slug(&def.slug)?;
         let is_builtin = self.inner.builtin_slugs.contains(&def.slug)
             || existing.as_ref().is_some_and(|r| r.is_builtin);
         let resolved_enabled =
             enabled.unwrap_or_else(|| existing.as_ref().map(|r| r.enabled).unwrap_or(def.enabled));
+
+        let file_path = self.inner.sites_dir.join(format!("{}.yaml", def.slug));
+        write_file_atomic(&self.inner.sites_dir, &def.slug, &file_path, yaml)?;
 
         let record = SourceRecord {
             id: existing.as_ref().map(|r| r.id).unwrap_or(0),
@@ -169,10 +193,6 @@ impl SiteRegistry {
             updated_at: 0,
         };
         let saved = self.inner.store.upsert_source(&record)?;
-
-        std::fs::create_dir_all(&self.inner.sites_dir)?;
-        let file_path = self.inner.sites_dir.join(format!("{}.yaml", def.slug));
-        std::fs::write(&file_path, yaml)?;
 
         let loaded = LoadedSite {
             source_id: saved.id,
@@ -189,6 +209,11 @@ impl SiteRegistry {
 
     /// Enable or disable an existing site definition in `Store` and in memory.
     pub fn set_enabled(&self, slug: &str, enabled: bool) -> Result<LoadedSite, SiteError> {
+        let _mutation_guard = self
+            .inner
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut record = self
             .inner
             .store
@@ -216,6 +241,11 @@ impl SiteRegistry {
 
     /// Delete a custom site definition, or reset a built-in site back to its embedded YAML.
     pub fn delete_definition(&self, slug: &str) -> Result<bool, SiteError> {
+        let _mutation_guard = self
+            .inner
+            .mutation_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(existing) = self
             .inner
             .store
@@ -262,7 +292,10 @@ impl SiteRegistry {
             .sites
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(slug);
+        let removed = guard.remove(slug);
+        if deleted || removed.is_some() {
+            self.inner.generation.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(deleted)
     }
 
@@ -303,6 +336,7 @@ impl SiteRegistry {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = map;
+        self.inner.generation.fetch_add(1, Ordering::AcqRel);
         Ok(count)
     }
 
@@ -313,6 +347,7 @@ impl SiteRegistry {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.insert(loaded.slug.clone(), loaded);
+        self.inner.generation.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -408,12 +443,48 @@ fn merge_dir_into_store(
 }
 
 fn remove_disk_files(sites_dir: &Path, slug: &str) {
+    if let Err(err) = crate::sites::schema::validate_slug(slug) {
+        tracing::warn!(slug = %slug, error = %err, "refusing to remove disk files for invalid site slug");
+        return;
+    }
     for ext in ["yaml", "yml"] {
         let path = sites_dir.join(format!("{slug}.{ext}"));
         if path.exists() {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+fn write_file_atomic(
+    sites_dir: &Path,
+    slug: &str,
+    target: &Path,
+    contents: &str,
+) -> Result<(), SiteError> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(sites_dir)?;
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = sites_dir.join(format!(".{slug}.yaml.{}.{seq}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    if let Err(err) = file
+        .write_all(contents.as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    drop(file);
+
+    if let Err(err) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 fn is_yaml_filename(name: &str) -> bool {

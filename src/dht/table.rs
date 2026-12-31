@@ -6,6 +6,8 @@ use crate::net_safety::is_globally_routable_ip;
 
 /// Maximum number of candidate DHT nodes retained in memory.
 pub const MAX_NODES: usize = 20_000;
+/// Maximum number of unverified discovered nodes retained (50% of `MAX_NODES`).
+pub const MAX_UNVERIFIED_NODES: usize = MAX_NODES / 2;
 /// Default BEP 51 sampling interval when a node omits `interval`.
 pub const DEFAULT_SAMPLE_INTERVAL_SECS: u64 = 600;
 const MAX_FAILURES_BEFORE_EVICT: u32 = 5;
@@ -20,18 +22,21 @@ pub struct NodeEntry {
     pub next_sample_at: u64,
     pub failures: u32,
     pub sample_interval_secs: u64,
+    pub verified: bool,
 }
 
 /// Bounded DHT node table enforcing BEP 51 per-node cooldowns (`>= 300s`).
 #[derive(Debug, Default)]
 pub struct NodeTable {
     nodes: HashMap<SocketAddr, NodeEntry>,
+    unverified_count: usize,
 }
 
 impl NodeTable {
     pub fn new() -> Self {
         Self {
             nodes: HashMap::new(),
+            unverified_count: 0,
         }
     }
 
@@ -61,8 +66,11 @@ impl NodeTable {
             return false;
         }
 
-        if self.nodes.len() >= MAX_NODES {
-            self.evict_one();
+        if self.nodes.len() >= MAX_NODES || self.unverified_count >= MAX_UNVERIFIED_NODES {
+            // Never evict a verified node in favor of an unverified discovered node.
+            if self.unverified_count == 0 || !self.evict_one_unverified() {
+                return false;
+            }
         }
         self.nodes.insert(
             addr,
@@ -73,9 +81,23 @@ impl NodeTable {
                 next_sample_at: now_secs,
                 failures: 0,
                 sample_interval_secs: DEFAULT_SAMPLE_INTERVAL_SECS,
+                verified: false,
             },
         );
+        self.unverified_count += 1;
         true
+    }
+
+    /// Mark an existing node entry as verified after receiving a valid KRPC response.
+    pub fn mark_verified(&mut self, addr: SocketAddr, now_secs: u64) {
+        if let Some(entry) = self.nodes.get_mut(&addr) {
+            if !entry.verified {
+                entry.verified = true;
+                self.unverified_count = self.unverified_count.saturating_sub(1);
+            }
+            entry.failures = 0;
+            entry.last_seen = entry.last_seen.max(now_secs);
+        }
     }
 
     /// Record a successful `sample_infohashes` roundtrip, honoring BEP 51 `interval` (`>= 300s`).
@@ -84,6 +106,10 @@ impl NodeTable {
             .unwrap_or(DEFAULT_SAMPLE_INTERVAL_SECS)
             .max(BEP51_MIN_INTERVAL_SECS);
         if let Some(entry) = self.nodes.get_mut(&addr) {
+            if !entry.verified {
+                entry.verified = true;
+                self.unverified_count = self.unverified_count.saturating_sub(1);
+            }
             entry.failures = 0;
             entry.last_seen = now_secs;
             entry.sample_interval_secs = interval;
@@ -107,7 +133,11 @@ impl NodeTable {
             }
         }
         if should_remove {
-            self.nodes.remove(&addr);
+            if let Some(removed) = self.nodes.remove(&addr) {
+                if !removed.verified {
+                    self.unverified_count = self.unverified_count.saturating_sub(1);
+                }
+            }
         }
     }
 
@@ -213,10 +243,11 @@ impl NodeTable {
         }
     }
 
-    fn evict_one(&mut self) {
+    fn evict_one_unverified(&mut self) -> bool {
         let victim = self
             .nodes
             .values()
+            .filter(|e| !e.verified)
             .max_by(|a, b| {
                 a.failures
                     .cmp(&b.failures)
@@ -225,6 +256,10 @@ impl NodeTable {
             .map(|e| e.addr);
         if let Some(addr) = victim {
             self.nodes.remove(&addr);
+            self.unverified_count = self.unverified_count.saturating_sub(1);
+            true
+        } else {
+            false
         }
     }
 }
@@ -268,5 +303,61 @@ mod tests {
             table.mark_failed(addr, 10);
         }
         assert!(table.is_empty());
+    }
+
+    #[test]
+    fn protects_verified_nodes_and_caps_unverified_entries() {
+        let mut table = NodeTable::new();
+        for i in 0..MAX_NODES {
+            let b1 = 1u8 + ((i / 65_025) as u8);
+            let b2 = ((i / 255) % 255) as u8;
+            let b3 = (i % 255) as u8;
+            // Use 1.x.x.x (skipping reserved ranges)
+            let addr = SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(b1, b2, b3, 1)),
+                6881,
+            );
+            table.nodes.insert(
+                addr,
+                NodeEntry {
+                    addr,
+                    id: None,
+                    last_seen: 100,
+                    next_sample_at: 100,
+                    failures: 0,
+                    sample_interval_secs: DEFAULT_SAMPLE_INTERVAL_SECS,
+                    verified: true,
+                },
+            );
+        }
+        table.unverified_count = 0;
+
+        let newcomer: SocketAddr = "8.8.8.8:6881".parse().unwrap();
+        assert!(!table.insert_discovered(newcomer, None, 200));
+        assert_eq!(table.len(), MAX_NODES);
+        assert!(!table.nodes.contains_key(&newcomer));
+
+        // Verify unverified cap evicts worst unverified entry instead of growing past cap.
+        let mut unv = NodeTable::new();
+        for i in 0..(MAX_UNVERIFIED_NODES + 5) {
+            let b1 = 11u8 + ((i / 65_025) as u8);
+            let b2 = ((i / 255) % 255) as u8;
+            let b3 = (i % 255) as u8;
+            let addr = SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(b1, b2, b3, 1)),
+                6881,
+            );
+            assert!(unv.insert_discovered(addr, None, 100 + i as u64));
+        }
+        assert_eq!(unv.len(), MAX_UNVERIFIED_NODES);
+        assert_eq!(unv.unverified_count, MAX_UNVERIFIED_NODES);
+        let first_addr: SocketAddr = "11.0.0.1:6881".parse().unwrap();
+        assert!(!unv.nodes.contains_key(&first_addr));
+
+        // mark_verified decrements unverified_count cleanly.
+        let sample_addr: SocketAddr = "11.0.10.1:6881".parse().unwrap();
+        unv.mark_verified(sample_addr, 999);
+        assert!(unv.nodes.get(&sample_addr).unwrap().verified);
+        assert_eq!(unv.unverified_count, MAX_UNVERIFIED_NODES - 1);
     }
 }

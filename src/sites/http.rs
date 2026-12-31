@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -15,6 +15,7 @@ use crate::sites::schema::{NetworkConfig, SiteError};
 pub const MAX_RESPONSE_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 const MAX_REDIRECT_HOPS: usize = 5;
+const MAX_PROXY_CLIENTS: usize = 32;
 const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (compatible; Neodymium/0.1; +https://github.com/neodymium)";
 
@@ -58,13 +59,19 @@ struct FlareSolverrSolution {
     response: String,
 }
 
+#[derive(Default)]
+struct ProxyClientCache {
+    map: HashMap<String, Client>,
+    order: VecDeque<String>,
+}
+
 /// SSRF-hardened HTTP client supporting direct fetches, per-site/global proxies, and FlareSolverr.
 #[derive(Clone)]
 pub struct SiteHttpClient {
     allow_private: bool,
     direct_client: Client,
     sidecar_client: Client,
-    proxy_clients: Arc<RwLock<HashMap<String, Client>>>,
+    proxy_clients: Arc<RwLock<ProxyClientCache>>,
 }
 
 impl Default for SiteHttpClient {
@@ -88,7 +95,7 @@ impl SiteHttpClient {
         let direct_client =
             build_client(allow_private, None).expect("failed to build direct reqwest client");
         let sidecar_client = Client::builder()
-            .dns_resolver(Arc::new(SafeDnsResolver::allow_private()))
+            .dns_resolver(Arc::new(SafeDnsResolver::allow_sidecar()))
             .redirect(redirect::Policy::none())
             .build()
             .expect("failed to build flaresolverr sidecar reqwest client");
@@ -97,7 +104,7 @@ impl SiteHttpClient {
             allow_private,
             direct_client,
             sidecar_client,
-            proxy_clients: Arc::new(RwLock::new(HashMap::new())),
+            proxy_clients: Arc::new(RwLock::new(ProxyClientCache::default())),
         }
     }
 
@@ -111,15 +118,23 @@ impl SiteHttpClient {
         network: &NetworkConfig,
         settings: &NetworkSettings,
     ) -> Result<String, SiteError> {
-        if !self.allow_private {
-            net_safety::validate_public_url(url)
-                .map_err(|err| SiteError::Http(format!("blocked target url: {err}")))?;
-        }
+        let safe_url = net_safety::redact_url_for_log(url);
+        let parsed_target = if !self.allow_private {
+            Some(
+                net_safety::validate_public_url(url)
+                    .map_err(|err| SiteError::Http(format!("blocked target url: {err}")))?,
+            )
+        } else {
+            None
+        };
 
         if let Some(fs) = network.flaresolverr.as_ref().filter(|fs| fs.enabled) {
             return self
                 .fetch_via_flaresolverr(
                     url,
+                    parsed_target.as_ref(),
+                    method,
+                    headers,
                     fs.url.as_deref(),
                     fs.max_timeout_ms,
                     timeout_secs,
@@ -145,24 +160,60 @@ impl SiteHttpClient {
             .timeout(Duration::from_secs(timeout_secs.max(1)))
             .send()
             .await
-            .map_err(|err| SiteError::Http(format!("request failed for {url}: {err}")))?;
+            .map_err(|err| {
+                SiteError::Http(format!(
+                    "request failed for {safe_url}: {}",
+                    err.without_url()
+                ))
+            })?;
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(SiteError::Http(format!("http {status} from {url}")));
+            return Err(SiteError::Http(format!("http {status} from {safe_url}")));
         }
 
-        read_body_capped(resp, url).await
+        read_body_capped(resp, &safe_url).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_via_flaresolverr(
         &self,
         target_url: &str,
+        parsed_target: Option<&url::Url>,
+        method: &str,
+        headers: &HashMap<String, String>,
         site_fs_url: Option<&str>,
         max_timeout_ms: u64,
         timeout_secs: u64,
         settings: &NetworkSettings,
     ) -> Result<String, SiteError> {
+        let safe_target = net_safety::redact_url_for_log(target_url);
+        let upper_method = method.trim().to_ascii_uppercase();
+        if upper_method != "GET" {
+            return Err(SiteError::Http(format!(
+                "flaresolverr does not support http method {upper_method:?}; only GET is supported"
+            )));
+        }
+        if !headers.is_empty() {
+            tracing::warn!(
+                url = %safe_target,
+                count = headers.len(),
+                "flaresolverr v3 ignores custom request headers"
+            );
+        }
+
+        if let Some(target) = parsed_target {
+            let host = target.host_str().ok_or_else(|| {
+                SiteError::Http(format!("blocked target url {safe_target}: missing host"))
+            })?;
+            let port = target.port_or_known_default().unwrap_or(80);
+            net_safety::resolve_and_validate_host(host, port)
+                .await
+                .map_err(|err| {
+                    SiteError::Http(format!("blocked flaresolverr target {safe_target}: {err}"))
+                })?;
+        }
+
         let fs_url = site_fs_url
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -177,8 +228,23 @@ impl SiteHttpClient {
                 SiteError::Http("flaresolverr enabled but no endpoint url configured".to_string())
             })?;
 
-        net_safety::validate_proxy_or_sidecar_url(fs_url)
-            .map_err(|err| SiteError::Http(format!("invalid flaresolverr url: {err}")))?;
+        let safe_fs_url = net_safety::redact_url_for_log(fs_url);
+        let parsed_fs = net_safety::validate_flaresolverr_url(fs_url).map_err(|err| {
+            SiteError::Http(format!("invalid flaresolverr url {safe_fs_url}: {err}"))
+        })?;
+        let fs_host = parsed_fs.host_str().ok_or_else(|| {
+            SiteError::Http(format!(
+                "invalid flaresolverr url {safe_fs_url}: missing host"
+            ))
+        })?;
+        let fs_port = parsed_fs.port_or_known_default().unwrap_or(80);
+        net_safety::resolve_and_validate_sidecar_host(fs_host, fs_port)
+            .await
+            .map_err(|err| {
+                SiteError::Http(format!(
+                    "blocked flaresolverr endpoint {safe_fs_url}: {err}"
+                ))
+            })?;
 
         let payload = json!({
             "cmd": "request.get",
@@ -194,16 +260,21 @@ impl SiteHttpClient {
             .timeout(Duration::from_secs(http_timeout_secs))
             .send()
             .await
-            .map_err(|err| SiteError::Http(format!("flaresolverr request failed: {err}")))?;
+            .map_err(|err| {
+                SiteError::Http(format!(
+                    "flaresolverr request failed for {safe_fs_url}: {}",
+                    err.without_url()
+                ))
+            })?;
 
         let status = resp.status();
         if !status.is_success() {
             return Err(SiteError::Http(format!(
-                "flaresolverr returned http {status}"
+                "flaresolverr returned http {status} from {safe_fs_url}"
             )));
         }
 
-        let body = read_body_capped(resp, fs_url).await?;
+        let body = read_body_capped(resp, &safe_fs_url).await?;
         let parsed: FlareSolverrResponse = serde_json::from_str(&body)
             .map_err(|err| SiteError::Parse(format!("invalid flaresolverr json: {err}")))?;
         if parsed.status != "ok" {
@@ -219,15 +290,16 @@ impl SiteHttpClient {
     }
 
     fn get_or_build_proxy_client(&self, proxy_url: &str) -> Result<Client, SiteError> {
+        let safe_proxy = net_safety::redact_url_for_log(proxy_url);
         net_safety::validate_proxy_or_sidecar_url(proxy_url)
-            .map_err(|err| SiteError::Http(format!("invalid proxy url: {err}")))?;
+            .map_err(|err| SiteError::Http(format!("invalid proxy url {safe_proxy}: {err}")))?;
 
         {
             let guard = self
                 .proxy_clients
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(client) = guard.get(proxy_url) {
+            if let Some(client) = guard.map.get(proxy_url) {
                 return Ok(client.clone());
             }
         }
@@ -237,7 +309,18 @@ impl SiteHttpClient {
             .proxy_clients
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(proxy_url.to_string(), client.clone());
+        if let Some(existing) = guard.map.get(proxy_url) {
+            return Ok(existing.clone());
+        }
+        while guard.map.len() >= MAX_PROXY_CLIENTS {
+            let Some(oldest) = guard.order.pop_front() else {
+                guard.map.clear();
+                break;
+            };
+            guard.map.remove(&oldest);
+        }
+        guard.order.push_back(proxy_url.to_string());
+        guard.map.insert(proxy_url.to_string(), client.clone());
         Ok(client)
     }
 }
@@ -257,6 +340,15 @@ fn resolve_proxy_url<'a>(
 fn build_client(allow_private: bool, proxy_url: Option<&str>) -> Result<Client, SiteError> {
     let resolver = if allow_private {
         SafeDnsResolver::allow_private()
+    } else if let Some(proxy_raw) = proxy_url {
+        if let Some(proxy_host) = url::Url::parse(proxy_raw)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+        {
+            SafeDnsResolver::for_proxy_host(proxy_host)
+        } else {
+            SafeDnsResolver::new()
+        }
     } else {
         SafeDnsResolver::new()
     };
@@ -279,8 +371,12 @@ fn build_client(allow_private: bool, proxy_url: Option<&str>) -> Result<Client, 
         .user_agent(DEFAULT_USER_AGENT);
 
     if let Some(proxy_raw) = proxy_url {
+        let safe_proxy = net_safety::redact_url_for_log(proxy_raw);
         let proxy = Proxy::all(proxy_raw).map_err(|err| {
-            SiteError::Http(format!("failed to configure proxy {proxy_raw:?}: {err}"))
+            SiteError::Http(format!(
+                "failed to configure proxy {safe_proxy:?}: {}",
+                err.without_url()
+            ))
         })?;
         builder = builder.proxy(proxy);
     }
@@ -306,12 +402,13 @@ fn build_header_map(headers: &HashMap<String, String>) -> Result<HeaderMap, Site
 }
 
 async fn read_body_capped(mut resp: Response, url: &str) -> Result<String, SiteError> {
+    let safe_url = net_safety::redact_url_for_log(url);
     if let Some(len_hdr) = resp.headers().get(CONTENT_LENGTH) {
         if let Ok(len_str) = len_hdr.to_str() {
             if let Ok(len) = len_str.trim().parse::<u64>() {
                 if len > MAX_RESPONSE_BODY_BYTES as u64 {
                     return Err(SiteError::Http(format!(
-                        "response from {url} exceeds 4 MiB limit ({len} bytes)"
+                        "response from {safe_url} exceeds 4 MiB limit ({len} bytes)"
                     )));
                 }
             }
@@ -319,14 +416,15 @@ async fn read_body_capped(mut resp: Response, url: &str) -> Result<String, SiteE
     }
 
     let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|err| SiteError::Http(format!("failed reading response body from {url}: {err}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        SiteError::Http(format!(
+            "failed reading response body from {safe_url}: {}",
+            err.without_url()
+        ))
+    })? {
         if buf.len().saturating_add(chunk.len()) > MAX_RESPONSE_BODY_BYTES {
             return Err(SiteError::Http(format!(
-                "response from {url} exceeds 4 MiB limit"
+                "response from {safe_url} exceeds 4 MiB limit"
             )));
         }
         buf.extend_from_slice(&chunk);

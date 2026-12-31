@@ -85,7 +85,10 @@ impl IntoResponse for ApiError {
 impl From<DbError> for ApiError {
     fn from(err: DbError) -> Self {
         match err {
-            DbError::InvalidRecord(msg) => Self::bad_request(msg),
+            DbError::InvalidRecord(msg) => {
+                tracing::warn!(error = %msg, "invalid or corrupt database record");
+                Self::bad_request("invalid or corrupt record")
+            }
             other => {
                 tracing::error!(error = %other, "database error in HTTP handler");
                 Self::internal("internal storage error")
@@ -125,7 +128,10 @@ impl From<SiteError> for ApiError {
             | SiteError::InvalidCategory { .. }
             | SiteError::InvalidField(_) => Self::bad_request(err.to_string()),
             SiteError::Store(db) => Self::from(db),
-            other => Self::new(StatusCode::BAD_GATEWAY, other.to_string()),
+            other => {
+                tracing::warn!(error = %other, "upstream site error in HTTP handler");
+                Self::new(StatusCode::BAD_GATEWAY, "upstream site request failed")
+            }
         }
     }
 }
@@ -135,7 +141,10 @@ impl From<DhtError> for ApiError {
         match err {
             DhtError::Db(db) => Self::from(db),
             DhtError::InvalidInfoHash(msg) => Self::bad_request(msg),
-            other => Self::new(StatusCode::BAD_GATEWAY, other.to_string()),
+            other => {
+                tracing::warn!(error = %other, "DHT error in HTTP handler");
+                Self::new(StatusCode::BAD_GATEWAY, "DHT operation failed")
+            }
         }
     }
 }

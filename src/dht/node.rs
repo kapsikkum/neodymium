@@ -3,7 +3,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -153,6 +153,29 @@ pub enum QueryKind {
     },
 }
 
+type PendingMap = HashMap<(SocketAddr, Vec<u8>), oneshot::Sender<KrpcResponse>>;
+
+struct PendingGuard {
+    pending: Arc<Mutex<PendingMap>>,
+    key: Option<(SocketAddr, Vec<u8>)>,
+}
+
+impl PendingGuard {
+    fn disarm(&mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            if let Ok(mut guard) = self.pending.lock() {
+                guard.remove(&key);
+            }
+        }
+    }
+}
+
 /// Read-only Mainline DHT node owning the single global UDP token bucket.
 ///
 /// Every outgoing UDP packet MUST pass through [`DhtNode::send_query`].
@@ -160,8 +183,7 @@ pub struct DhtNode {
     node_id: [u8; NODE_ID_LEN],
     transport: Arc<dyn Transport>,
     bucket: tokio::sync::Mutex<TokenBucket>,
-    pending: Arc<Mutex<HashMap<Vec<u8>, oneshot::Sender<KrpcResponse>>>>,
-    next_tx: AtomicU16,
+    pending: Arc<Mutex<PendingMap>>,
     stats: Arc<DhtStats>,
     remaining_budget: Option<AtomicU32>,
     query_timeout: Duration,
@@ -202,7 +224,6 @@ impl DhtNode {
             transport,
             bucket: tokio::sync::Mutex::new(TokenBucket::new(max_pps)),
             pending: Arc::new(Mutex::new(HashMap::new())),
-            next_tx: AtomicU16::new(1),
             stats,
             remaining_budget: packet_budget.map(AtomicU32::new),
             query_timeout,
@@ -239,11 +260,24 @@ impl DhtNode {
         // Single global UDP token bucket — no bypass path exists.
         self.bucket.lock().await.acquire().await;
 
-        let tx_id = self
-            .next_tx
-            .fetch_add(1, Ordering::Relaxed)
-            .to_be_bytes()
-            .to_vec();
+        let (tx, rx) = oneshot::channel();
+        let tx_id = {
+            let mut guard = self.pending.lock().map_err(|_| DhtError::ShuttingDown)?;
+            let mut chosen = vec![0u8; 4];
+            loop {
+                rand::rng().fill_bytes(&mut chosen);
+                if !guard.contains_key(&(addr, chosen.clone())) {
+                    break;
+                }
+            }
+            guard.insert((addr, chosen.clone()), tx);
+            chosen
+        };
+        let mut pending_guard = PendingGuard {
+            pending: Arc::clone(&self.pending),
+            key: Some((addr, tx_id.clone())),
+        };
+
         let pkt = match query {
             QueryKind::Ping => krpc::encode_ping(&tx_id, self.node_id),
             QueryKind::FindNode { target } => krpc::encode_find_node(&tx_id, self.node_id, target),
@@ -255,29 +289,21 @@ impl DhtNode {
             }
         };
 
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut guard = self.pending.lock().map_err(|_| DhtError::ShuttingDown)?;
-            guard.insert(tx_id.clone(), tx);
-        }
-
         if let Err(err) = self.transport.send_to(&pkt, addr).await {
-            if let Ok(mut guard) = self.pending.lock() {
-                guard.remove(&tx_id);
-            }
             return Err(DhtError::Io(err));
         }
         self.stats.record_packet_out(addr.ip(), pkt.len());
 
         match tokio::time::timeout(self.query_timeout, rx).await {
-            Ok(Ok(resp)) => Ok(resp),
-            Ok(Err(_)) => Err(DhtError::RemoteError),
-            Err(_) => {
-                if let Ok(mut guard) = self.pending.lock() {
-                    guard.remove(&tx_id);
-                }
-                Err(DhtError::Timeout)
+            Ok(Ok(resp)) => {
+                pending_guard.disarm();
+                Ok(resp)
             }
+            Ok(Err(_)) => {
+                pending_guard.disarm();
+                Err(DhtError::RemoteError)
+            }
+            Err(_) => Err(DhtError::Timeout),
         }
     }
 
@@ -308,14 +334,14 @@ impl DhtNode {
                                         let waiter = pending
                                             .lock()
                                             .ok()
-                                            .and_then(|mut map| map.remove(&tx_id));
+                                            .and_then(|mut map| map.remove(&(from, tx_id)));
                                         if let Some(tx) = waiter {
                                             let _ = tx.send(*body);
                                         }
                                     }
                                     Ok(KrpcMessage::Error { tx_id, .. }) => {
                                         if let Ok(mut map) = pending.lock() {
-                                            map.remove(&tx_id);
+                                            map.remove(&(from, tx_id));
                                         }
                                     }
                                     Ok(KrpcMessage::IncomingQuery) => {
@@ -483,6 +509,62 @@ mod tests {
         transport.inject(pub_addr, incoming);
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(transport.sent_count(), 6);
+
+        let _ = shutdown_tx.send(true);
+        let _ = recv_handle.await;
+    }
+
+    #[tokio::test]
+    async fn uses_4byte_tx_id_rejects_spoofed_source_and_cleans_cancelled_pending() {
+        let transport = Arc::new(FakeTransport::new(None));
+        let stats = Arc::new(DhtStats::new());
+        let node = Arc::new(DhtNode::with_budget(
+            transport.clone(),
+            50,
+            stats,
+            10,
+            Duration::from_millis(250),
+        ));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let recv_handle = node.spawn_recv_loop(shutdown_rx);
+
+        let target: SocketAddr = "1.1.1.1:6881".parse().unwrap();
+        let spoofer: SocketAddr = "8.8.8.8:6881".parse().unwrap();
+        let n = Arc::clone(&node);
+        let query_task = tokio::spawn(async move { n.send_query(target, QueryKind::Ping).await });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let tx_id = {
+            let sent = transport.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            let decoded = bencode::decode(&sent[0].2).unwrap();
+            let tx = decoded.dict_get_bytes(b"t").unwrap().to_vec();
+            assert_eq!(tx.len(), 4);
+            tx
+        };
+
+        // Spoofed reply from a different SocketAddr must be ignored.
+        transport.inject(
+            spoofer,
+            FakeTransport::encode_ok_response(&tx_id, Default::default()),
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!query_task.is_finished());
+
+        // Authentic reply from target completes the query.
+        transport.inject(
+            target,
+            FakeTransport::encode_ok_response(&tx_id, Default::default()),
+        );
+        assert!(query_task.await.unwrap().is_ok());
+
+        // Dropping an in-flight send_query removes its pending entry via PendingGuard.
+        {
+            let fut = node.send_query(target, QueryKind::Ping);
+            tokio::pin!(fut);
+            let _ = tokio::time::timeout(Duration::from_millis(20), &mut fut).await;
+        }
+        assert!(node.pending.lock().unwrap().is_empty());
 
         let _ = shutdown_tx.send(true);
         let _ = recv_handle.await;

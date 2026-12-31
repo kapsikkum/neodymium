@@ -5,7 +5,7 @@
   import DhtTraffic from '../components/DhtTraffic.svelte';
   import SwarmBar from '../components/SwarmBar.svelte';
   import { apiFetch, ApiError } from '../lib/api';
-  import { isAdmin } from '../lib/auth.svelte';
+  import { clearSession, isAdmin } from '../lib/auth.svelte';
   import {
     copyText,
     formatBytes,
@@ -17,6 +17,7 @@
   import { isModernTheme, themeState } from '../lib/theme.svelte';
   import { pushToast } from '../lib/toast.svelte';
   import type {
+    AuthStatusResponse,
     DhtPresetInfo,
     DhtSettingsRecord,
     DhtStatsSnapshot,
@@ -48,6 +49,7 @@
 
   let es: EventSource | null = null;
   let reconnectTimer: number | null = null;
+  let statusAbort: AbortController | null = null;
   let destroyed = false;
   let streamRevision = 0;
   let hasServerTime = false;
@@ -111,6 +113,7 @@
   }
 
   function ingestStats(snap: DhtStatsSnapshot, samples: DhtTrafficSample[], revision?: number) {
+    if (destroyed) return;
     const fromStream = revision === undefined;
     const timestamp = validTime(snap.sampled_at) ? snap.sampled_at : undefined;
     const previous = stats?.sampled_at;
@@ -134,11 +137,18 @@
   }
 
   async function loadStatus() {
+    if (destroyed) return;
+    statusAbort?.abort();
+    const controller = new AbortController();
+    statusAbort = controller;
     loading = true;
     error = null;
     const revision = streamRevision;
     try {
-      const res = await apiFetch<DhtStatusResponse>('/api/v1/dht/status');
+      const res = await apiFetch<DhtStatusResponse>('/api/v1/dht/status', {
+        signal: controller.signal,
+      });
+      if (destroyed || controller.signal.aborted) return;
       settings = res.settings;
       presets = res.presets;
       ingestStats(res.stats, res.history ?? [], revision);
@@ -148,9 +158,15 @@
         .slice(0, 100);
       syncForm(res.settings);
     } catch (err) {
+      if (destroyed || controller.signal.aborted) return;
       error = err instanceof ApiError ? err.message : 'Failed to load DHT status';
     } finally {
-      loading = false;
+      if (statusAbort === controller) {
+        statusAbort = null;
+        if (!destroyed && !controller.signal.aborted) {
+          loading = false;
+        }
+      }
     }
   }
 
@@ -163,6 +179,27 @@
       es.close();
       es = null;
     }
+  }
+
+  async function handleStreamError() {
+    try {
+      const st = await apiFetch<AuthStatusResponse>('/api/v1/auth/status', {
+        skipAuthRedirect: true,
+      });
+      if (destroyed) return;
+      if (!st.authenticated && !st.public_ui) {
+        closeStream();
+        clearSession('Session expired. Please sign in again.');
+        navigate(st.initialized ? '/login' : '/setup', { replace: true });
+        return;
+      }
+    } catch {
+      // Transient error checking auth status; fall through to reconnect if still mounted.
+      if (destroyed) return;
+    }
+    if (destroyed || es !== null || reconnectTimer !== null) return;
+    streamState = 'reconnecting';
+    reconnectTimer = window.setTimeout(connectStream, 2200);
   }
 
   function connectStream() {
@@ -206,8 +243,7 @@
         es = null;
       }
       if (!destroyed) {
-        streamState = 'reconnecting';
-        reconnectTimer = window.setTimeout(connectStream, 2200);
+        void handleStreamError();
       }
     };
   }
@@ -293,6 +329,8 @@
     connectStream();
     return () => {
       destroyed = true;
+      statusAbort?.abort();
+      statusAbort = null;
       closeStream();
     };
   });

@@ -112,8 +112,8 @@
   let namesOnly = $state(init.namesOnly);
   let minSize = $state(init.minSize);
   let maxSize = $state(init.maxSize);
-  let minSeeders = $state(init.minSeeders);
-  let maxSeeders = $state(init.maxSeeders);
+  let minSeeders = $state<string | number | null>(init.minSeeders);
+  let maxSeeders = $state<string | number | null>(init.maxSeeders);
   let minAge = $state(init.minAge);
   let maxAge = $state(init.maxAge);
   let sort = $state<SortCol>(init.sort);
@@ -162,8 +162,8 @@
       (namesOnly ? 1 : 0) +
       (minSize ? 1 : 0) +
       (maxSize ? 1 : 0) +
-      (minSeeders ? 1 : 0) +
-      (maxSeeders ? 1 : 0) +
+      (String(minSeeders ?? '').trim() ? 1 : 0) +
+      (String(maxSeeders ?? '').trim() ? 1 : 0) +
       (minAge ? 1 : 0) +
       (maxAge ? 1 : 0),
   );
@@ -241,8 +241,10 @@
     if (namesOnly) p.set('in', 'name');
     if (minSize.trim()) p.set('min_size', minSize.trim());
     if (maxSize.trim()) p.set('max_size', maxSize.trim());
-    if (minSeeders.trim()) p.set('min_seeders', minSeeders.trim());
-    if (maxSeeders.trim()) p.set('max_seeders', maxSeeders.trim());
+    const minSeedersStr = String(minSeeders ?? '').trim();
+    const maxSeedersStr = String(maxSeeders ?? '').trim();
+    if (minSeedersStr) p.set('min_seeders', minSeedersStr);
+    if (maxSeedersStr) p.set('max_seeders', maxSeedersStr);
     if (minAge.trim()) p.set('min_age', minAge.trim());
     if (maxAge.trim()) p.set('max_age', maxAge.trim());
     if (sort !== 'relevance') p.set('sort', sort);
@@ -256,6 +258,11 @@
       eventSource.close();
       eventSource = null;
     }
+    if (requeryTimer !== null) {
+      window.clearTimeout(requeryTimer);
+      requeryTimer = null;
+    }
+    streamRequeryPending = false;
     sseActive = false;
   }
 
@@ -383,6 +390,9 @@
       params = new URLSearchParams(submittedParams);
     } else {
       fetchAbort?.abort();
+      if (allowStartSse) {
+        closeSse();
+      }
       params = buildSearchParams();
     }
     const ctrl = new AbortController();
@@ -453,6 +463,7 @@
     e?.preventDefault();
     page = 1;
     lastSseKey = '';
+    closeSse();
     void fetchTorrents(true);
   }
 

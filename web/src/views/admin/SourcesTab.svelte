@@ -52,6 +52,8 @@ fields:
   let yamlText = $state('');
   let editorEnabled = $state(true);
   let saving = $state(false);
+  let togglingSlug = $state<string | null>(null);
+  let deleting = $state(false);
   let deleteConfirmSlug = $state<string | null>(null);
 
   let testQuery = $state('ubuntu');
@@ -71,6 +73,7 @@ fields:
   }
 
   function openNew() {
+    if (saving) return;
     editingSlug = null;
     editingBuiltin = false;
     yamlText = NEW_SITE_TEMPLATE;
@@ -81,6 +84,7 @@ fields:
   }
 
   function openEdit(site: AdminSiteDto) {
+    if (saving) return;
     editingSlug = site.slug;
     editingBuiltin = site.is_builtin;
     yamlText = site.yaml;
@@ -91,6 +95,8 @@ fields:
   }
 
   async function toggleEnabled(site: AdminSiteDto) {
+    if (togglingSlug !== null || deleting) return;
+    togglingSlug = site.slug;
     try {
       const updated = await apiFetch<AdminSiteDto>(
         `/api/v1/admin/sites/${encodeURIComponent(site.slug)}/enabled`,
@@ -107,6 +113,8 @@ fields:
       pushToast(`${updated.name} ${updated.enabled ? 'enabled' : 'disabled'}`, 'ok');
     } catch (err) {
       pushToast(err instanceof ApiError ? err.message : 'Failed to toggle source', 'error');
+    } finally {
+      togglingSlug = null;
     }
   }
 
@@ -177,6 +185,8 @@ fields:
   }
 
   async function deleteSite(slug: string) {
+    if (deleting) return;
+    deleting = true;
     try {
       await apiFetch<{ ok: boolean }>(`/api/v1/admin/sites/${encodeURIComponent(slug)}`, {
         method: 'DELETE',
@@ -191,6 +201,8 @@ fields:
       pushToast(`Removed ${slug}`, 'ok');
     } catch (err) {
       pushToast(err instanceof ApiError ? err.message : 'Delete failed', 'error');
+    } finally {
+      deleting = false;
     }
   }
 
@@ -219,7 +231,7 @@ fields:
           <Icon name="refresh" size={14} />
           <span>{reloading ? 'Reloading' : 'Reload from Disk'}</span>
         </button>
-        <button type="button" class="btn btn-primary btn-sm" onclick={openNew}>
+        <button type="button" class="btn btn-primary btn-sm" disabled={saving} onclick={openNew}>
           <Icon name="plus" size={14} />
           <span>New Site</span>
         </button>
@@ -262,6 +274,7 @@ fields:
                       class={['toggle-chip mono', site.enabled && 'on']}
                       aria-pressed={site.enabled}
                       aria-label={`${site.name}: ${site.enabled ? 'enabled' : 'disabled'}`}
+                      disabled={togglingSlug !== null || deleting}
                       onclick={() => toggleEnabled(site)}
                     >
                       <span>{site.enabled ? 'on' : 'off'}</span>
@@ -272,6 +285,7 @@ fields:
                       type="button"
                       class="site-link"
                       aria-label={`Edit ${site.name} YAML`}
+                      disabled={saving}
                       onclick={() => openEdit(site)}
                     >
                       <Icon name="edit" size={14} />
@@ -306,6 +320,7 @@ fields:
                         type="button"
                         class="btn btn-sm btn-icon btn-danger"
                         title={site.is_builtin ? 'Reset built-in' : 'Delete site'}
+                        disabled={deleting}
                         onclick={() => (deleteConfirmSlug = site.slug)}
                       >
                         <Icon name="trash" size={14} />
@@ -328,8 +343,8 @@ fields:
             Confirm removal or reset of <strong class="mono">{deleteConfirmSlug}</strong>.
           </span>
           <div class="btn-row">
-            <button type="button" class="btn btn-sm" onclick={() => (deleteConfirmSlug = null)}>Cancel</button>
-            <button type="button" class="btn btn-sm btn-danger" onclick={() => deleteSite(deleteConfirmSlug!)}>
+            <button type="button" class="btn btn-sm" disabled={deleting} onclick={() => (deleteConfirmSlug = null)}>Cancel</button>
+            <button type="button" class="btn btn-sm btn-danger" disabled={deleting} onclick={() => deleteSite(deleteConfirmSlug!)}>
               {sites.find((s) => s.slug === deleteConfirmSlug)?.is_builtin ? 'Reset built-in' : 'Delete site'}
             </button>
           </div>
@@ -441,7 +456,7 @@ fields:
                         </tr>
                       </thead>
                       <tbody>
-                        {#each testResult.sample as row (row.magnet_hash + row.name)}
+                        {#each testResult.sample as row, i (`${row.magnet_hash}:${row.name}:${i}`)}
                           <tr>
                             <td style="font-size: 13px">{row.name}</td>
                             <td><span class="tag">{row.category}</span></td>

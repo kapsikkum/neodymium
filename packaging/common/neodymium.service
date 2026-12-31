@@ -10,6 +10,7 @@ DynamicUser=yes
 StateDirectory=neodymium
 StateDirectoryMode=0750
 WorkingDirectory=/var/lib/neodymium
+Environment=BIND_ADDR=127.0.0.1:4000
 EnvironmentFile=-/etc/neodymium/neodymium.env
 Environment=NEODYMIUM_DATA_DIR=/var/lib/neodymium
 ExecStart=/usr/bin/neodymium serve

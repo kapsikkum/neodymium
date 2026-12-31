@@ -349,6 +349,8 @@ mod tests {
             dht_bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             admin_user: admin_user.map(str::to_string),
             admin_password: admin_password.map(str::to_string),
+            trusted_proxies: Vec::new(),
+            cookie_secure: false,
         }
     }
 

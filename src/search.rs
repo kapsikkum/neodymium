@@ -20,6 +20,8 @@ pub const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 pub const GLOBAL_SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
+const MAX_CACHE_ENTRIES: usize = 512;
+const OUTER_WAIT_GRACE: Duration = Duration::from_millis(250);
 
 /// Lifecycle state reported for a single site during a live search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,12 +78,14 @@ pub enum SearchEvent {
 
 struct CachedTerm {
     completed_at: Instant,
+    registry_gen: u64,
     statuses: Vec<SourceStatus>,
 }
 
 struct InFlightTerm {
     tx: broadcast::Sender<SearchEvent>,
     notify: Arc<Notify>,
+    statuses: Arc<Mutex<Vec<SourceStatus>>>,
     result: Mutex<Option<Vec<SourceStatus>>>,
 }
 
@@ -181,6 +185,7 @@ impl SearchCoordinator {
 
         if !waiting.is_empty() {
             let timeout = self.inner.search_timeout;
+            let wait_limit = timeout.saturating_add(OUTER_WAIT_GRACE);
             let wait_fut = async {
                 let mut collected = Vec::with_capacity(waiting.len());
                 for handle in &waiting {
@@ -188,35 +193,11 @@ impl SearchCoordinator {
                 }
                 collected
             };
-            match tokio::time::timeout(timeout, wait_fut).await {
+            match tokio::time::timeout(wait_limit, wait_fut).await {
                 Ok(groups) => cached_groups.extend(groups),
                 Err(_) => {
                     for handle in &waiting {
-                        if let Some(done) = handle
-                            .result
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .clone()
-                        {
-                            cached_groups.push(done);
-                        } else {
-                            let enabled = self.inner.registry.enabled_definitions();
-                            cached_groups.push(
-                                enabled
-                                    .into_iter()
-                                    .map(|s| SourceStatus {
-                                        slug: s.slug,
-                                        name: s.name,
-                                        status: SourceStatusKind::TimedOut,
-                                        indexed: 0,
-                                        raw_count: 0,
-                                        latency_ms: timeout.as_millis() as u64,
-                                        error: Some("search timed out".to_string()),
-                                        cached: false,
-                                    })
-                                    .collect(),
-                            );
-                        }
+                        cached_groups.push(snapshot_or_timeout(handle, timeout));
                     }
                 }
             }
@@ -258,23 +239,22 @@ impl SearchCoordinator {
 
         let initial_statuses = {
             let mut groups = cached_groups.clone();
-            let enabled = self.inner.registry.enabled_definitions();
-            for _ in &active_handles {
-                groups.push(
-                    enabled
-                        .iter()
-                        .map(|s| SourceStatus {
-                            slug: s.slug.clone(),
-                            name: s.name.clone(),
-                            status: SourceStatusKind::Queued,
-                            indexed: 0,
-                            raw_count: 0,
-                            latency_ms: 0,
-                            error: None,
-                            cached: false,
-                        })
-                        .collect(),
-                );
+            for handle in &active_handles {
+                let current = if let Some(done) = handle
+                    .result
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                {
+                    done
+                } else {
+                    handle
+                        .statuses
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone()
+                };
+                groups.push(current);
             }
             merge_statuses(groups)
         };
@@ -285,6 +265,7 @@ impl SearchCoordinator {
 
         let (combined_tx, combined_rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let timeout = self.inner.search_timeout;
+        let wait_limit = timeout.saturating_add(OUTER_WAIT_GRACE);
         let base_cached = cached_groups;
 
         tokio::spawn(async move {
@@ -293,10 +274,15 @@ impl SearchCoordinator {
                 let tx = combined_tx.clone();
                 forwarders.spawn(async move {
                     loop {
+                        if tx.receiver_count() == 0 {
+                            break;
+                        }
                         match rx.recv().await {
                             Ok(SearchEvent::SearchComplete { .. }) => break,
                             Ok(evt) => {
-                                let _ = tx.send(evt);
+                                if tx.send(evt).is_err() {
+                                    break;
+                                }
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(broadcast::error::RecvError::Closed) => break,
@@ -305,21 +291,26 @@ impl SearchCoordinator {
                 });
             }
 
-            let _ = tokio::time::timeout(timeout, async {
-                while forwarders.join_next().await.is_some() {}
+            let wait_res = tokio::time::timeout(wait_limit, async {
+                while forwarders.join_next().await.is_some() {
+                    if combined_tx.receiver_count() == 0 {
+                        forwarders.abort_all();
+                        break;
+                    }
+                }
             })
             .await;
+            if wait_res.is_err() {
+                forwarders.abort_all();
+            }
+
+            if combined_tx.receiver_count() == 0 {
+                return;
+            }
 
             let mut final_groups = base_cached;
             for handle in &active_handles {
-                if let Some(res) = handle
-                    .result
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone()
-                {
-                    final_groups.push(res);
-                }
+                final_groups.push(snapshot_or_timeout(handle, timeout));
             }
             let _ = combined_tx.send(SearchEvent::SearchComplete {
                 statuses: merge_statuses(final_groups),
@@ -330,7 +321,14 @@ impl SearchCoordinator {
     }
 
     fn acquire_term(&self, norm_key: String, raw_term: String, subscribe: bool) -> TermAcquisition {
-        let mut to_spawn: Option<(String, String, Arc<InFlightTerm>, Vec<LoadedSite>)> = None;
+        struct PendingTermSpawn {
+            norm_key: String,
+            raw_term: String,
+            handle: Arc<InFlightTerm>,
+            sites: Vec<LoadedSite>,
+            pre_gen: u64,
+        }
+        let mut to_spawn: Option<PendingTermSpawn> = None;
 
         let acquisition = {
             let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -341,20 +339,24 @@ impl SearchCoordinator {
                 .cache
                 .retain(|_, entry| entry.completed_at.elapsed() < ttl);
 
+            let current_gen = self.inner.registry.generation();
             if let Some(entry) = state.cache.get(&norm_key) {
-                let cached_statuses = entry
-                    .statuses
-                    .iter()
-                    .map(|s| {
-                        let mut c = s.clone();
-                        c.cached = true;
-                        if c.status == SourceStatusKind::Done {
-                            c.status = SourceStatusKind::Cached;
-                        }
-                        c
-                    })
-                    .collect();
-                return TermAcquisition::Cached(cached_statuses);
+                if entry.registry_gen == current_gen {
+                    let cached_statuses = entry
+                        .statuses
+                        .iter()
+                        .map(|s| {
+                            let mut c = s.clone();
+                            c.cached = true;
+                            if c.status == SourceStatusKind::Done {
+                                c.status = SourceStatusKind::Cached;
+                            }
+                            c
+                        })
+                        .collect();
+                    return TermAcquisition::Cached(cached_statuses);
+                }
+                state.cache.remove(&norm_key);
             }
 
             if let Some(existing) = state.in_flight.get(&norm_key) {
@@ -374,22 +376,52 @@ impl SearchCoordinator {
                 } else {
                     None
                 };
+                let pre_gen = current_gen;
+                let enabled = self.inner.registry.enabled_definitions();
+                let mut initial: Vec<SourceStatus> = enabled
+                    .iter()
+                    .map(|s| SourceStatus {
+                        slug: s.slug.clone(),
+                        name: s.name.clone(),
+                        status: SourceStatusKind::Queued,
+                        indexed: 0,
+                        raw_count: 0,
+                        latency_ms: 0,
+                        error: None,
+                        cached: false,
+                    })
+                    .collect();
+                initial.sort_by(|a, b| a.slug.cmp(&b.slug));
                 let handle = Arc::new(InFlightTerm {
                     tx,
                     notify: Arc::new(Notify::new()),
+                    statuses: Arc::new(Mutex::new(initial)),
                     result: Mutex::new(None),
                 });
-                let enabled = self.inner.registry.enabled_definitions();
                 state.in_flight.insert(norm_key.clone(), handle.clone());
-                to_spawn = Some((norm_key, raw_term, handle.clone(), enabled));
+                to_spawn = Some(PendingTermSpawn {
+                    norm_key,
+                    raw_term,
+                    handle: handle.clone(),
+                    sites: enabled,
+                    pre_gen,
+                });
                 TermAcquisition::InFlight { handle, rx }
             }
         };
 
-        if let Some((norm_key, raw_term, handle, sites)) = to_spawn {
+        if let Some(spawn) = to_spawn {
             let inner = self.inner.clone();
             tokio::spawn(async move {
-                run_term_search(inner, norm_key, raw_term, handle, sites).await;
+                run_term_search(
+                    inner,
+                    spawn.norm_key,
+                    spawn.raw_term,
+                    spawn.handle,
+                    spawn.sites,
+                    spawn.pre_gen,
+                )
+                .await;
             });
         }
 
@@ -435,12 +467,81 @@ async fn wait_for_term(handle: &Arc<InFlightTerm>) -> Vec<SourceStatus> {
     }
 }
 
+fn snapshot_or_timeout(handle: &Arc<InFlightTerm>, timeout: Duration) -> Vec<SourceStatus> {
+    if let Some(done) = handle
+        .result
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    {
+        return done;
+    }
+    let mut live = handle
+        .statuses
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    for status in &mut live {
+        if matches!(
+            status.status,
+            SourceStatusKind::Queued | SourceStatusKind::Fetching
+        ) {
+            status.status = SourceStatusKind::TimedOut;
+            status.latency_ms = timeout.as_millis() as u64;
+            status.error = Some("search timed out".to_string());
+        }
+    }
+    live
+}
+
+fn update_live_status(live: &Arc<Mutex<Vec<SourceStatus>>>, updated: &SourceStatus) {
+    let mut guard = live.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(entry) = guard.iter_mut().find(|s| s.slug == updated.slug) {
+        *entry = updated.clone();
+    } else {
+        guard.push(updated.clone());
+        guard.sort_by(|a, b| a.slug.cmp(&b.slug));
+    }
+}
+
+fn insert_cache_bounded(
+    state: &mut CoordinatorState,
+    key: String,
+    statuses: Vec<SourceStatus>,
+    ttl: Duration,
+    registry_gen: u64,
+) {
+    state
+        .cache
+        .retain(|_, entry| entry.completed_at.elapsed() < ttl);
+    while state.cache.len() >= MAX_CACHE_ENTRIES {
+        let oldest_key = state
+            .cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.completed_at)
+            .map(|(k, _)| k.clone());
+        let Some(oldest) = oldest_key else {
+            break;
+        };
+        state.cache.remove(&oldest);
+    }
+    state.cache.insert(
+        key,
+        CachedTerm {
+            completed_at: Instant::now(),
+            registry_gen,
+            statuses,
+        },
+    );
+}
+
 async fn run_term_search(
     inner: Arc<CoordinatorInner>,
     norm_key: String,
     raw_term: String,
     handle: Arc<InFlightTerm>,
     sites: Vec<LoadedSite>,
+    pre_gen: u64,
 ) {
     let mut statuses: BTreeMap<String, SourceStatus> = BTreeMap::new();
     let mut join_set = JoinSet::new();
@@ -468,9 +569,18 @@ async fn run_term_search(
         let pacer = inner.pacer.clone();
         let store = inner.store.clone();
         let tx = handle.tx.clone();
+        let live_statuses = Arc::clone(&handle.statuses);
         let term = raw_term.clone();
         join_set.spawn(async move {
             let started = Instant::now();
+            {
+                let mut guard = live_statuses.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(entry) = guard.iter_mut().find(|s| s.slug == site.slug) {
+                    if entry.status == SourceStatusKind::Queued {
+                        entry.status = SourceStatusKind::Fetching;
+                    }
+                }
+            }
             let _ = tx.send(SearchEvent::SourceFetching {
                 slug: site.slug.clone(),
                 name: site.name.clone(),
@@ -525,19 +635,18 @@ async fn run_term_search(
                         indexed,
                         latency_ms,
                     });
-                    statuses.insert(
-                        slug.clone(),
-                        SourceStatus {
-                            slug,
-                            name,
-                            status: SourceStatusKind::Done,
-                            indexed,
-                            raw_count,
-                            latency_ms,
-                            error: None,
-                            cached: false,
-                        },
-                    );
+                    let entry = SourceStatus {
+                        slug: slug.clone(),
+                        name,
+                        status: SourceStatusKind::Done,
+                        indexed,
+                        raw_count,
+                        latency_ms,
+                        error: None,
+                        cached: false,
+                    };
+                    update_live_status(&handle.statuses, &entry);
+                    statuses.insert(slug, entry);
                 }
                 Ok(Err((slug, name, error, latency_ms))) => {
                     let _ = handle.tx.send(SearchEvent::SourceError {
@@ -545,19 +654,18 @@ async fn run_term_search(
                         name: name.clone(),
                         error: error.clone(),
                     });
-                    statuses.insert(
-                        slug.clone(),
-                        SourceStatus {
-                            slug,
-                            name,
-                            status: SourceStatusKind::Error,
-                            indexed: 0,
-                            raw_count: 0,
-                            latency_ms,
-                            error: Some(error),
-                            cached: false,
-                        },
-                    );
+                    let entry = SourceStatus {
+                        slug: slug.clone(),
+                        name,
+                        status: SourceStatusKind::Error,
+                        indexed: 0,
+                        raw_count: 0,
+                        latency_ms,
+                        error: Some(error),
+                        cached: false,
+                    };
+                    update_live_status(&handle.statuses, &entry);
+                    statuses.insert(slug, entry);
                 }
                 Err(join_err) => {
                     tracing::error!(error = %join_err, "site search task panicked or cancelled");
@@ -570,36 +678,52 @@ async fn run_term_search(
 
     if timed_out {
         join_set.abort_all();
-        for status in statuses.values_mut() {
-            if matches!(
-                status.status,
-                SourceStatusKind::Queued | SourceStatusKind::Fetching
-            ) {
+    }
+    for status in statuses.values_mut() {
+        if matches!(
+            status.status,
+            SourceStatusKind::Queued | SourceStatusKind::Fetching
+        ) {
+            if timed_out {
                 status.status = SourceStatusKind::TimedOut;
                 status.latency_ms = timeout.as_millis() as u64;
                 status.error = Some("search timed out".to_string());
-                let _ = handle.tx.send(SearchEvent::SourceError {
-                    slug: status.slug.clone(),
-                    name: status.name.clone(),
-                    error: "search timed out".to_string(),
-                });
+            } else {
+                status.status = SourceStatusKind::Error;
+                status.error = Some("site task aborted".to_string());
             }
+            update_live_status(&handle.statuses, status);
+            let _ = handle.tx.send(SearchEvent::SourceError {
+                slug: status.slug.clone(),
+                name: status.name.clone(),
+                error: status.error.clone().unwrap_or_default(),
+            });
         }
     }
 
     let final_statuses: Vec<SourceStatus> = statuses.into_values().collect();
+    *handle.statuses.lock().unwrap_or_else(|p| p.into_inner()) = final_statuses.clone();
     *handle.result.lock().unwrap_or_else(|p| p.into_inner()) = Some(final_statuses.clone());
 
+    let should_cache = !final_statuses.is_empty()
+        && final_statuses.iter().all(|s| {
+            !matches!(
+                s.status,
+                SourceStatusKind::Error | SourceStatusKind::TimedOut
+            )
+        });
     {
         let mut state = inner.state.lock().unwrap_or_else(|p| p.into_inner());
         state.in_flight.remove(&norm_key);
-        state.cache.insert(
-            norm_key,
-            CachedTerm {
-                completed_at: Instant::now(),
-                statuses: final_statuses.clone(),
-            },
-        );
+        if should_cache && inner.registry.generation() == pre_gen {
+            insert_cache_bounded(
+                &mut state,
+                norm_key,
+                final_statuses.clone(),
+                inner.cache_ttl,
+                pre_gen,
+            );
+        }
     }
 
     let _ = handle.tx.send(SearchEvent::SearchComplete {
@@ -848,6 +972,171 @@ categories:
         assert!(saw_done);
         assert!(saw_err);
         let statuses = final_statuses.expect("SearchComplete received");
+        let slow = statuses
+            .iter()
+            .find(|s| s.slug == "s_slow")
+            .expect("slow status");
+        assert_eq!(slow.status, SourceStatusKind::TimedOut);
+
+        // Partial error / timeout results must NOT be cached.
+        let (_init2, maybe_rx2) = coordinator.start_and_subscribe(&ParsedQuery::plain("hit"));
+        assert!(
+            maybe_rx2.is_some(),
+            "expected error/timeout search not to be cached"
+        );
+    }
+
+    #[test]
+    fn cache_is_bounded_and_evicts_oldest_entries() {
+        let mut state = CoordinatorState {
+            cache: HashMap::new(),
+            in_flight: HashMap::new(),
+        };
+        let ttl = Duration::from_secs(900);
+        state.cache.insert(
+            "oldest".to_string(),
+            CachedTerm {
+                completed_at: Instant::now() - Duration::from_secs(10),
+                registry_gen: 0,
+                statuses: Vec::new(),
+            },
+        );
+        for i in 1..MAX_CACHE_ENTRIES {
+            insert_cache_bounded(&mut state, format!("term-{i}"), Vec::new(), ttl, 0);
+        }
+        assert_eq!(state.cache.len(), MAX_CACHE_ENTRIES);
+        assert!(state.cache.contains_key("oldest"));
+
+        insert_cache_bounded(&mut state, "newest".to_string(), Vec::new(), ttl, 0);
+        assert_eq!(state.cache.len(), MAX_CACHE_ENTRIES);
+        assert!(!state.cache.contains_key("oldest"));
+        assert!(state.cache.contains_key("newest"));
+    }
+
+    #[tokio::test]
+    async fn registry_changes_invalidate_cached_searches_immediately() {
+        let (_store, _db_dir, registry, _sites_dir, coordinator) =
+            setup_coordinator(Duration::from_secs(900), Duration::from_secs(5));
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/site_a"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/site_b"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+
+        registry
+            .save_definition(
+                &test_json_site("site_a", "Site A", &server.uri(), "/site_a"),
+                Some(true),
+            )
+            .expect("save site_a");
+
+        let q = ParsedQuery::plain("dune");
+        let first = coordinator.await_search(&q).await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].slug, "site_a");
+        assert_eq!(first[0].status, SourceStatusKind::Done);
+
+        // Cache hit before any registry mutation.
+        let (cached, rx) = coordinator.start_and_subscribe(&q);
+        assert!(rx.is_none());
+        assert_eq!(cached[0].status, SourceStatusKind::Cached);
+
+        // Adding/enabling a site invalidates the cache immediately.
+        registry
+            .save_definition(
+                &test_json_site("site_b", "Site B", &server.uri(), "/site_b"),
+                Some(true),
+            )
+            .expect("save site_b");
+        let (_, rx_after_enable) = coordinator.start_and_subscribe(&q);
+        assert!(rx_after_enable.is_some(), "enable/add must miss cache");
+        let after_enable = coordinator.await_search(&q).await;
+        assert_eq!(after_enable.len(), 2);
+
+        // Disabling a site invalidates the cache immediately.
+        registry
+            .set_enabled("site_b", false)
+            .expect("disable site_b");
+        let (_, rx_after_disable) = coordinator.start_and_subscribe(&q);
+        assert!(rx_after_disable.is_some(), "disable must miss cache");
+        let after_disable = coordinator.await_search(&q).await;
+        assert_eq!(after_disable.len(), 1);
+        assert_eq!(after_disable[0].slug, "site_a");
+
+        // Updating a site definition invalidates the cache immediately.
+        registry
+            .save_definition(
+                &test_json_site("site_a", "Site A Updated", &server.uri(), "/site_a"),
+                Some(true),
+            )
+            .expect("update site_a");
+        let (_, rx_after_update) = coordinator.start_and_subscribe(&q);
+        assert!(rx_after_update.is_some(), "update must miss cache");
+        let after_update = coordinator.await_search(&q).await;
+        assert_eq!(after_update.len(), 1);
+        assert_eq!(after_update[0].name, "Site A Updated");
+    }
+
+    #[tokio::test]
+    async fn late_sse_subscriber_sees_live_snapshot_and_timeout_synthesizes_status() {
+        let (_store, _db_dir, registry, _sites_dir, coordinator) =
+            setup_coordinator(Duration::from_secs(900), Duration::from_millis(500));
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/fast"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/slow"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(3))
+                    .set_body_json(json!([])),
+            )
+            .mount(&server)
+            .await;
+
+        registry
+            .save_definition(
+                &test_json_site("s_fast", "FAST", &server.uri(), "/fast"),
+                Some(true),
+            )
+            .expect("save fast");
+        registry
+            .save_definition(
+                &test_json_site("s_slow", "SLOW", &server.uri(), "/slow"),
+                Some(true),
+            )
+            .expect("save slow");
+
+        let q = ParsedQuery::plain("alpha");
+        let (_init, _rx1) = coordinator.start_and_subscribe(&q);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let (late_snapshot, rx2) = coordinator.start_and_subscribe(&q);
+        let fast = late_snapshot
+            .iter()
+            .find(|s| s.slug == "s_fast")
+            .expect("fast status");
+        assert_eq!(fast.status, SourceStatusKind::Done);
+
+        let mut rx = rx2.expect("sse stream");
+        let mut completed = None;
+        while let Ok(evt) = rx.recv().await {
+            if let SearchEvent::SearchComplete { statuses } = evt {
+                completed = Some(statuses);
+                break;
+            }
+        }
+        let statuses = completed.expect("SearchComplete");
         let slow = statuses
             .iter()
             .find(|s| s.slug == "s_slow")

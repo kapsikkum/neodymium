@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 use chrono::Utc;
 use fjall::{Iter, Keyspace, Readable};
@@ -714,12 +714,16 @@ pub fn list_latest(
             let Some(raw) = snapshot.get(&ks.torrents, encode_u64(id))? else {
                 continue;
             };
-            let rec = serde_json::from_slice(&raw)?;
-            if !filters.matches_record(&rec, false, now) {
-                continue;
-            }
-            if total >= filters.offset && total < end {
-                matched.push(rec);
+            if known_total.is_none() {
+                let probe: LatestProbe = serde_json::from_slice(&raw)?;
+                if !probe.matches_filters(filters, now) {
+                    continue;
+                }
+                if total >= filters.offset && total < end {
+                    matched.push(serde_json::from_slice(&raw)?);
+                }
+            } else if total >= filters.offset && total < end {
+                matched.push(serde_json::from_slice(&raw)?);
             }
             total += 1;
             if known_total.is_some() && total >= end {
@@ -729,21 +733,142 @@ pub fn list_latest(
         return Ok((matched, known_total.unwrap_or(total)));
     }
 
+    let snapshot = store.database().snapshot();
+    let page_end = filters.offset.saturating_add(filters.limit);
+    let desc = filters.dir == SortDir::Desc;
+    let mut heap: BinaryHeap<LatestSortKey> = BinaryHeap::new();
+    let mut total = 0usize;
+
+    let mut scan_keyspace = |keyspace: &Keyspace| -> Result<(), DbError> {
+        for guard in snapshot.iter(keyspace) {
+            let id_bytes = guard.value()?;
+            let id = decode_u64(&id_bytes).ok_or_else(|| {
+                DbError::InvalidRecord("corrupt id bytes in latest index".to_string())
+            })?;
+            let Some(raw) = snapshot.get(&ks.torrents, encode_u64(id))? else {
+                continue;
+            };
+            let probe: LatestProbe = serde_json::from_slice(&raw)?;
+            if !probe.matches_filters(filters, now) {
+                continue;
+            }
+            total += 1;
+            if page_end == 0 {
+                continue;
+            }
+            let sort_key = LatestSortKey::from_probe(&probe, filters.sort, desc);
+            if heap.len() < page_end {
+                heap.push(sort_key);
+            } else if let Some(worst) = heap.peek() {
+                if sort_key < *worst {
+                    heap.pop();
+                    heap.push(sort_key);
+                }
+            }
+        }
+        Ok(())
+    };
+
     if scan_non_dht {
-        collect_from_latest(store, &ks.latest_non_dht, filters, now, &mut matched)?;
+        scan_keyspace(&ks.latest_non_dht)?;
     }
     if scan_dht {
-        collect_from_latest(store, &ks.latest_dht, filters, now, &mut matched)?;
+        scan_keyspace(&ks.latest_dht)?;
     }
 
-    sort_records(&mut matched, filters.sort, filters.dir);
-    let total = matched.len();
-    let page = matched
+    let mut page = Vec::new();
+    for entry in heap
+        .into_sorted_vec()
         .into_iter()
         .skip(filters.offset)
         .take(filters.limit)
-        .collect();
+    {
+        let Reverse(id) = entry.key.2;
+        if let Some(raw) = snapshot.get(&ks.torrents, encode_u64(id))? {
+            page.push(serde_json::from_slice(&raw)?);
+        }
+    }
     Ok((page, total))
+}
+
+/// Lightweight projection used for filtering and ranking in `list_latest` without retaining full
+/// torrent payloads (files, descriptions, event logs) in memory.
+#[derive(Debug, Deserialize)]
+struct LatestProbe {
+    id: u64,
+    published_at: i64,
+    size_in_bytes: u64,
+    #[serde(default)]
+    seeders: Option<u32>,
+    category_id: u32,
+    source_id: u64,
+    is_dht: bool,
+}
+
+impl LatestProbe {
+    fn matches_filters(&self, filters: &SearchFilters, now: i64) -> bool {
+        let stub = TorrentRecord {
+            id: self.id,
+            magnet_hash: String::new(),
+            magnet_url: String::new(),
+            name: String::new(),
+            description: None,
+            canonical_url: None,
+            published_at: self.published_at,
+            size_in_bytes: self.size_in_bytes,
+            seeders: self.seeders,
+            leechers: None,
+            category_id: self.category_id,
+            source_id: self.source_id,
+            is_dht: self.is_dht,
+            files: Vec::new(),
+            file_names: String::new(),
+            view_count: 0,
+            last_viewed_at: None,
+            last_scraped_at: None,
+            event_log: Vec::new(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        filters.matches_record(&stub, false, now)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct LatestSortKey {
+    key: (u64, i64, Reverse<u64>),
+    desc: bool,
+}
+
+impl LatestSortKey {
+    fn from_probe(probe: &LatestProbe, sort: SortField, desc: bool) -> Self {
+        let primary = match sort {
+            SortField::Relevance | SortField::PublishedAt => 0,
+            SortField::Seeders => u64::from(probe.seeders.unwrap_or(0)),
+            SortField::Size => probe.size_in_bytes,
+        };
+        Self {
+            key: (primary, probe.published_at, Reverse(probe.id)),
+            desc,
+        }
+    }
+}
+
+impl Ord for LatestSortKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let ord = self.key.cmp(&other.key);
+        if self.desc {
+            ord.reverse()
+        } else {
+            ord
+        }
+    }
+}
+
+impl PartialOrd for LatestSortKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Category counts for a Fresh feed window, ignoring category selection and pagination.
@@ -919,54 +1044,6 @@ fn resolve_latest_keyspaces(
     let includes_dht_source = dht_id.is_some_and(|id| filters.source_ids.contains(&id));
     let includes_non_dht_source = filters.source_ids.iter().any(|id| Some(*id) != dht_id);
     Ok((includes_non_dht_source, includes_dht_source))
-}
-
-fn collect_from_latest(
-    store: &Store,
-    keyspace: &Keyspace,
-    filters: &SearchFilters,
-    now: i64,
-    out: &mut Vec<TorrentRecord>,
-) -> Result<(), DbError> {
-    for guard in keyspace.iter() {
-        let id_bytes = guard.value()?;
-        let id = decode_u64(&id_bytes).ok_or_else(|| {
-            DbError::InvalidRecord("corrupt id bytes in latest index".to_string())
-        })?;
-        let Some(rec) = get_torrent(store, id)? else {
-            continue;
-        };
-        if filters.matches_record(&rec, false, now) {
-            out.push(rec);
-        }
-    }
-    Ok(())
-}
-
-fn sort_records(records: &mut [TorrentRecord], sort: SortField, dir: SortDir) {
-    records.sort_by(|a, b| {
-        let ord = match sort {
-            SortField::Relevance | SortField::PublishedAt => a
-                .published_at
-                .cmp(&b.published_at)
-                .then_with(|| b.id.cmp(&a.id)),
-            SortField::Seeders => a
-                .seeders
-                .unwrap_or(0)
-                .cmp(&b.seeders.unwrap_or(0))
-                .then_with(|| a.published_at.cmp(&b.published_at))
-                .then_with(|| b.id.cmp(&a.id)),
-            SortField::Size => a
-                .size_in_bytes
-                .cmp(&b.size_in_bytes)
-                .then_with(|| a.published_at.cmp(&b.published_at))
-                .then_with(|| b.id.cmp(&a.id)),
-        };
-        match dir {
-            SortDir::Asc => ord,
-            SortDir::Desc => ord.reverse(),
-        }
-    });
 }
 
 fn load_by_hash_raw(
@@ -1525,5 +1602,88 @@ mod tests {
         }
         let final_rec = get_torrent(&store, rec_id).expect("get").expect("exists");
         assert_eq!(final_rec.event_log.len(), MAX_EVENTS_PER_TORRENT);
+    }
+
+    #[test]
+    fn list_latest_non_default_sorts_rank_with_bounded_heap_and_tie_breakers() {
+        let (store, _dir) = Store::open_temp().expect("open temp store");
+        let make = |n: u8, ts: i64, size: u64, seeders: Option<u32>, is_dht: bool| {
+            let mut item = make_new(
+                sample_hash(n),
+                &format!("Item {n}"),
+                if is_dht { 1 } else { 2 },
+                is_dht,
+            );
+            item.published_at = ts;
+            item.size_in_bytes = size;
+            item.seeders = seeders;
+            item
+        };
+        let recs = index_torrents_deferred(
+            &store,
+            vec![
+                make(1, 200, 500, Some(10), false),
+                make(2, 200, 500, Some(10), false),
+                make(3, 300, 900, Some(50), true),
+                make(4, 100, 100, None, false),
+                make(5, 250, 700, Some(30), false),
+            ],
+        )
+        .expect("insert items");
+
+        // Size Desc including DHT: id3 (900), id5 (700), id1 (500, lower id first on desc tie), id2 (500), id4 (100).
+        let (page, total) = list_latest(
+            &store,
+            &SearchFilters {
+                include_dht: true,
+                sort: SortField::Size,
+                dir: SortDir::Desc,
+                offset: 1,
+                limit: 2,
+                ..SearchFilters::default()
+            },
+        )
+        .expect("size desc");
+        assert_eq!(total, 5);
+        assert_eq!(
+            page.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![recs[4].id, recs[0].id]
+        );
+
+        // Seeders Asc excluding DHT: id4 (0), id2 (10, higher id first on asc tie), id1 (10), id5 (30).
+        let (page, total) = list_latest(
+            &store,
+            &SearchFilters {
+                include_dht: false,
+                sort: SortField::Seeders,
+                dir: SortDir::Asc,
+                offset: 0,
+                limit: 3,
+                ..SearchFilters::default()
+            },
+        )
+        .expect("seeders asc");
+        assert_eq!(total, 4);
+        assert_eq!(
+            page.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![recs[3].id, recs[1].id, recs[0].id]
+        );
+
+        // Limit 0 still counts exact total matches.
+        let (page, total) = list_latest(
+            &store,
+            &SearchFilters {
+                include_dht: true,
+                sort: SortField::PublishedAt,
+                dir: SortDir::Asc,
+                min_seeders: Some(10),
+                offset: 0,
+                limit: 0,
+                ..SearchFilters::default()
+            },
+        )
+        .expect("limit zero");
+        assert!(page.is_empty());
+        assert_eq!(total, 4);
     }
 }

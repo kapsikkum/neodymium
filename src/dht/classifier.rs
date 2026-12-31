@@ -72,7 +72,7 @@ fn patterns() -> &'static Patterns {
     static PATTERNS: OnceLock<Patterns> = OnceLock::new();
     PATTERNS.get_or_init(|| Patterns {
         banned_age_sexual: Regex::new(
-            r"(?i)\b(?:(?:[5-9]|1[0-5])\s*(?:yo|yr|yrs|y\.?o\.?|year\s+old).{0,24}(?:sex|porn|nude|xxx|naked|nsfw)|(?:sex|porn|nude|xxx|naked|nsfw).{0,24}(?:[5-9]|1[0-5])\s*(?:yo|yr|yrs|y\.?o\.?|year\s+old)|teen(?:1[0-5])(?:sex|porn|nude|xxx))\b",
+            r"(?i)\b(?:(?:[5-9]|1[0-5])\s*(?:yo|yr|yrs|y[\s.]*o\.?|year\s+old).{0,24}(?:sex|porn|nude|xxx|naked|nsfw)|(?:sex|porn|nude|xxx|naked|nsfw).{0,24}(?:[5-9]|1[0-5])\s*(?:yo|yr|yrs|y[\s.]*o\.?|year\s+old)|teen(?:1[0-5])(?:sex|porn|nude|xxx))\b",
         )
         .expect("valid age-safety regex"),
         banned_word_tokens: Regex::new(r"(?i)\b(?:csam|csae|pthc|pytc|pedo|paedo)\b")
@@ -213,6 +213,7 @@ fn is_blocked(name: &str, files: &[TorrentFile], custom_banned_keywords: &[Strin
         let pat = patterns();
         if pat.banned_word_tokens.is_match(&normalized)
             || pat.banned_age_sexual.is_match(&normalized)
+            || pat.banned_age_sexual.is_match(&lower)
         {
             return true;
         }
@@ -592,5 +593,12 @@ mod tests {
             ),
             ClassifyOutcome::Blocked
         );
+        for variant in ["12 y.o. nude", "12 y o xxx", "14y.o.porn"] {
+            assert_eq!(
+                classify_torrent(variant, &[file("clip.mp4", 5000)], &[]),
+                ClassifyOutcome::Blocked,
+                "expected {variant:?} to be blocked"
+            );
+        }
     }
 }

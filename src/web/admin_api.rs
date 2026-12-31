@@ -17,10 +17,14 @@ use crate::sites::{self, LoadedSite, NetworkConfig, PacingConfig, ResponseFormat
 use crate::taxonomy;
 use crate::torrents;
 use crate::web::error::ApiError;
-use crate::web::middleware::{attach_cookie, build_clear_session_cookie, require_admin, AdminAuth};
+use crate::web::middleware::{
+    attach_cookie, build_clear_session_cookie, require_admin, AdminAuth, OptionalConnectInfo,
+};
 use crate::web::state::AppState;
 
 const SAMPLE_LIMIT: usize = 20;
+const BACKUP_CHUNK_BYTES: usize = 64 * 1024;
+const BACKUP_CHANNEL_CAPACITY: usize = 16;
 
 #[derive(Serialize)]
 pub struct SiteDefinitionSummary {
@@ -196,7 +200,7 @@ pub async fn list_sites(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<AdminSiteDto>>, ApiError> {
-    require_admin(&state, &headers, false).await?;
+    require_admin(&state, &headers, false, None).await?;
     let sites = state
         .registry
         .list_definitions()
@@ -209,10 +213,11 @@ pub async fn list_sites(
 /// `POST /api/v1/admin/sites`
 pub async fn create_site(
     State(state): State<AppState>,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     headers: HeaderMap,
     Json(body): Json<SaveSiteRequest>,
 ) -> Result<(StatusCode, Json<AdminSiteDto>), ApiError> {
-    require_admin(&state, &headers, true).await?;
+    require_admin(&state, &headers, true, connect_info).await?;
 
     let registry = state.registry.clone();
     let loaded = state
@@ -226,11 +231,12 @@ pub async fn create_site(
 /// `PUT /api/v1/admin/sites/{slug}`
 pub async fn update_site(
     State(state): State<AppState>,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     Path(slug): Path<String>,
     headers: HeaderMap,
     Json(body): Json<SaveSiteRequest>,
 ) -> Result<Json<AdminSiteDto>, ApiError> {
-    require_admin(&state, &headers, true).await?;
+    require_admin(&state, &headers, true, connect_info).await?;
 
     let def = SiteDefinition::from_yaml(&body.yaml)?;
     if def.slug != slug {
@@ -252,11 +258,12 @@ pub async fn update_site(
 /// `PATCH /api/v1/admin/sites/{slug}/enabled`
 pub async fn set_site_enabled(
     State(state): State<AppState>,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     Path(slug): Path<String>,
     headers: HeaderMap,
     Json(body): Json<SetSiteEnabledRequest>,
 ) -> Result<Json<AdminSiteDto>, ApiError> {
-    require_admin(&state, &headers, true).await?;
+    require_admin(&state, &headers, true, connect_info).await?;
 
     let registry = state.registry.clone();
     let loaded = state
@@ -270,10 +277,11 @@ pub async fn set_site_enabled(
 /// `DELETE /api/v1/admin/sites/{slug}`
 pub async fn delete_site(
     State(state): State<AppState>,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     Path(slug): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&state, &headers, true).await?;
+    require_admin(&state, &headers, true, connect_info).await?;
 
     let registry = state.registry.clone();
     let deleted = state
@@ -291,9 +299,10 @@ pub async fn delete_site(
 /// `POST /api/v1/admin/sites/reload`
 pub async fn reload_sites(
     State(state): State<AppState>,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&state, &headers, true).await?;
+    require_admin(&state, &headers, true, connect_info).await?;
 
     let registry = state.registry.clone();
     let count = state
@@ -307,10 +316,11 @@ pub async fn reload_sites(
 /// `POST /api/v1/admin/sites/test`
 pub async fn test_site(
     State(state): State<AppState>,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     headers: HeaderMap,
     Json(body): Json<TestSiteRequest>,
 ) -> Result<Json<TestSiteResponse>, ApiError> {
-    require_admin(&state, &headers, true).await?;
+    require_admin(&state, &headers, true, connect_info).await?;
 
     let def = SiteDefinition::from_yaml(&body.yaml)?;
     let started = std::time::Instant::now();
@@ -372,7 +382,7 @@ pub async fn list_api_keys(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ApiKeyDto>>, ApiError> {
-    require_admin(&state, &headers, false).await?;
+    require_admin(&state, &headers, false, None).await?;
 
     let records = state
         .store
@@ -385,10 +395,11 @@ pub async fn list_api_keys(
 /// `POST /api/v1/admin/api-keys`
 pub async fn create_api_key(
     State(state): State<AppState>,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     headers: HeaderMap,
     Json(body): Json<CreateApiKeyRequest>,
 ) -> Result<(StatusCode, Json<CreateApiKeyResponse>), ApiError> {
-    require_admin(&state, &headers, true).await?;
+    require_admin(&state, &headers, true, connect_info).await?;
 
     let mut parsed_scopes = Vec::with_capacity(body.scopes.len());
     for raw in &body.scopes {
@@ -413,10 +424,11 @@ pub async fn create_api_key(
 /// `DELETE /api/v1/admin/api-keys/{id}`
 pub async fn revoke_api_key(
     State(state): State<AppState>,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     Path(id): Path<u64>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&state, &headers, true).await?;
+    require_admin(&state, &headers, true, connect_info).await?;
 
     let revoked = state
         .store
@@ -435,7 +447,7 @@ pub async fn get_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<AdminSettingsDto>, ApiError> {
-    require_admin(&state, &headers, false).await?;
+    require_admin(&state, &headers, false, None).await?;
 
     let dto = state.store.blocking(|s| load_settings_dto(&s)).await?;
 
@@ -445,10 +457,11 @@ pub async fn get_settings(
 /// `PUT /api/v1/admin/settings`
 pub async fn put_settings(
     State(state): State<AppState>,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     headers: HeaderMap,
     Json(body): Json<UpdateAdminSettingsRequest>,
 ) -> Result<Json<AdminSettingsDto>, ApiError> {
-    require_admin(&state, &headers, true).await?;
+    require_admin(&state, &headers, true, connect_info).await?;
 
     if let Some(ref proxy) = body.global_proxy {
         let trimmed = proxy.trim();
@@ -461,7 +474,7 @@ pub async fn put_settings(
     if let Some(ref fs_url) = body.default_flaresolverr_url {
         let trimmed = fs_url.trim();
         if !trimmed.is_empty() {
-            net_safety::validate_proxy_or_sidecar_url(trimmed).map_err(|err| {
+            net_safety::validate_flaresolverr_url(trimmed).map_err(|err| {
                 ApiError::bad_request(format!("invalid default_flaresolverr_url: {err}"))
             })?;
         }
@@ -501,10 +514,11 @@ pub async fn put_settings(
 /// `POST /api/v1/admin/password`
 pub async fn change_password(
     State(state): State<AppState>,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     headers: HeaderMap,
     Json(body): Json<ChangePasswordRequest>,
 ) -> Result<Response, ApiError> {
-    let admin = require_admin(&state, &headers, true).await?;
+    let admin = require_admin(&state, &headers, true, connect_info).await?;
     let user_id = match admin {
         AdminAuth::Session { user, .. } => user.id,
         AdminAuth::ApiKey(_) => {
@@ -527,7 +541,15 @@ pub async fn change_password(
         .await??;
 
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
-    attach_cookie(&mut resp, build_clear_session_cookie(&headers));
+    attach_cookie(
+        &mut resp,
+        build_clear_session_cookie(
+            &headers,
+            connect_info,
+            &state.config.trusted_proxies,
+            state.config.cookie_secure,
+        ),
+    );
     Ok(resp)
 }
 
@@ -536,7 +558,7 @@ pub async fn get_storage(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<AdminStorageResponse>, ApiError> {
-    require_admin(&state, &headers, false).await?;
+    require_admin(&state, &headers, false, None).await?;
 
     let cfg = state.config.clone();
     let (usage, (non_dht, dht), tantivy_docs) = state
@@ -566,7 +588,7 @@ pub async fn export_backup(
     headers: HeaderMap,
     Query(query): Query<BackupQuery>,
 ) -> Result<Response, ApiError> {
-    require_admin(&state, &headers, false).await?;
+    require_admin(&state, &headers, false, None).await?;
 
     let mode_raw = query
         .mode
@@ -584,22 +606,32 @@ pub async fn export_backup(
         }
     };
 
-    let bytes = state
-        .store
-        .blocking(move |s| {
-            let mut buf = Vec::new();
-            backup::export_backup(&s, mode, &mut buf)?;
-            Ok(buf)
-        })
-        .await?;
+    let (tx, rx) =
+        tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(BACKUP_CHANNEL_CAPACITY);
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || {
+        let tx_err = tx.clone();
+        let mut writer = ChannelWriter::new(tx);
+        let res = backup::export_backup(&store, mode, &mut writer).and_then(|stats| {
+            std::io::Write::flush(&mut writer)?;
+            Ok(stats)
+        });
+        if let Err(err) = res {
+            tracing::error!(error = %err, "streaming backup export failed");
+            let _ = tx_err.blocking_send(Err(std::io::Error::other("backup export failed")));
+        }
+    });
 
     let disposition = format!("attachment; filename=\"neodymium-{mode_label}.ndbak.gz\"");
     let resp = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/gzip")
         .header(CONTENT_DISPOSITION, disposition)
-        .body(axum::body::Body::from(bytes))
-        .map_err(|err| ApiError::internal(err.to_string()))?;
+        .body(axum::body::Body::from_stream(ChannelStream(rx)))
+        .map_err(|err| {
+            tracing::error!(error = %err, "failed to build backup response");
+            ApiError::internal("failed to build backup response")
+        })?;
 
     Ok(resp)
 }
@@ -607,10 +639,11 @@ pub async fn export_backup(
 /// `POST /api/v1/admin/restore`
 pub async fn import_backup(
     State(state): State<AppState>,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<RestoreStats>, ApiError> {
-    require_admin(&state, &headers, true).await?;
+    require_admin(&state, &headers, true, connect_info).await?;
 
     if body.is_empty() {
         return Err(ApiError::bad_request("restore payload must not be empty"));
@@ -642,9 +675,10 @@ pub async fn import_backup(
 /// `POST /api/v1/admin/reindex`
 pub async fn reindex(
     State(state): State<AppState>,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_admin(&state, &headers, true).await?;
+    require_admin(&state, &headers, true, connect_info).await?;
 
     let reindexed = state
         .store
@@ -652,6 +686,67 @@ pub async fn reindex(
         .await?;
 
     Ok(Json(serde_json::json!({ "reindexed": reindexed })))
+}
+
+struct ChannelStream(tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>);
+
+impl futures_util::stream::Stream for ChannelStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+struct ChannelWriter {
+    tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    buf: Vec<u8>,
+}
+
+impl ChannelWriter {
+    fn new(tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>) -> Self {
+        Self {
+            tx,
+            buf: Vec::with_capacity(BACKUP_CHUNK_BYTES),
+        }
+    }
+
+    fn send_buf(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(BACKUP_CHUNK_BYTES));
+        self.tx
+            .blocking_send(Ok(Bytes::from(chunk)))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client disconnected"))
+    }
+}
+
+impl std::io::Write for ChannelWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let mut remaining = data;
+        while !remaining.is_empty() {
+            let space = BACKUP_CHUNK_BYTES.saturating_sub(self.buf.len());
+            if space == 0 {
+                self.send_buf()?;
+                continue;
+            }
+            let take = remaining.len().min(space);
+            self.buf.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            if self.buf.len() >= BACKUP_CHUNK_BYTES {
+                self.send_buf()?;
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.send_buf()
+    }
 }
 
 fn load_settings_dto(store: &crate::db::Store) -> Result<AdminSettingsDto, crate::db::DbError> {

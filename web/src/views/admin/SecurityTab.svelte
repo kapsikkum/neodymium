@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import Icon from '../../components/Icon.svelte';
   import { apiFetch, ApiError } from '../../lib/api';
-  import { clearSession } from '../../lib/auth.svelte';
+  import { authState, clearSession } from '../../lib/auth.svelte';
   import { navigate } from '../../lib/router.svelte';
   import { pushToast } from '../../lib/toast.svelte';
   import type { AdminSettingsDto } from '../../lib/types';
@@ -31,6 +31,7 @@
     try {
       const dto = await apiFetch<AdminSettingsDto>('/api/v1/admin/settings');
       publicUi = dto.public_ui;
+      authState.publicUi = dto.public_ui;
       requireTorznabKey = dto.require_torznab_api_key;
       requireJsonKey = dto.require_json_api_key;
       globalProxy = dto.global_proxy;
@@ -61,6 +62,7 @@
         },
       });
       publicUi = dto.public_ui;
+      authState.publicUi = dto.public_ui;
       requireTorznabKey = dto.require_torznab_api_key;
       requireJsonKey = dto.require_json_api_key;
       globalProxy = dto.global_proxy;

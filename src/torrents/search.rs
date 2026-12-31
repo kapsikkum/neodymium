@@ -82,7 +82,7 @@ pub fn search_torrents(
     query: &ParsedQuery,
     filters: &SearchFilters,
 ) -> Result<SearchResult, DbError> {
-    if query.raw.trim().is_empty() && !query.has_positive_clauses() && !query.has_exclusions() {
+    if !query.has_positive_clauses() && !query.has_exclusions() {
         let (items, total) = repo::list_latest(store, filters)?;
         return Ok(SearchResult { items, total });
     }
@@ -106,11 +106,14 @@ pub fn search_torrents(
         }
     }
 
-    if must_clauses.is_empty() || needs_scan {
+    let is_scan_fallback = must_clauses.is_empty() || needs_scan;
+    if is_scan_fallback {
         must_clauses.push((Occur::Must, Box::new(AllQuery)));
     }
 
-    append_filter_clauses(&mut must_clauses, fields, filters, now);
+    let exclude_dht =
+        !query.has_positive_clauses() && !filters.include_dht && filters.source_ids.is_empty();
+    append_filter_clauses(&mut must_clauses, fields, filters, now, exclude_dht);
 
     let tantivy_query = BooleanQuery::new(must_clauses);
     let candidate_limit = filters
@@ -120,8 +123,19 @@ pub fn search_torrents(
         .clamp(MIN_CANDIDATE_POOL, MAX_CANDIDATE_POOL);
 
     let searcher = store.tantivy_reader().searcher();
-    let top_docs: Vec<(Score, tantivy::DocAddress)> =
-        searcher.search(&tantivy_query, &TopDocs::with_limit(candidate_limit))?;
+    let top_docs: Vec<(Score, tantivy::DocAddress)> = if is_scan_fallback {
+        searcher
+            .search(
+                &tantivy_query,
+                &TopDocs::with_limit(candidate_limit)
+                    .order_by_fast_field::<i64>("published_at", tantivy::Order::Desc),
+            )?
+            .into_iter()
+            .map(|(_, doc_addr)| (1.0, doc_addr))
+            .collect()
+    } else {
+        searcher.search(&tantivy_query, &TopDocs::with_limit(candidate_limit))?
+    };
 
     let mut ranked: Vec<(f32, TorrentRecord)> = Vec::new();
     for (bm25, doc_addr) in top_docs {
@@ -132,7 +146,7 @@ pub fn search_torrents(
         let Some(rec) = repo::get_torrent(store, id)? else {
             continue;
         };
-        if !filters.matches_record(&rec, true, now) {
+        if !filters.matches_record(&rec, query.has_positive_clauses(), now) {
             continue;
         }
         if !query.matches_record(
@@ -165,7 +179,16 @@ fn append_filter_clauses(
     fields: &SearchFields,
     filters: &SearchFilters,
     now: i64,
+    exclude_dht: bool,
 ) {
+    if exclude_dht {
+        let term = Term::from_field_u64(fields.is_dht, 0);
+        must.push((
+            Occur::Must,
+            Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+        ));
+    }
+
     let expanded_cats = filters.expanded_category_ids();
     if !expanded_cats.is_empty() {
         let cat_clauses: Vec<(Occur, Box<dyn Query>)> = expanded_cats
@@ -727,5 +750,66 @@ mod tests {
         let mut expected_all = facets.by_category_non_dht.clone();
         expected_all.insert(2040, 1);
         assert_eq!(facets.by_category_all, expected_all);
+    }
+
+    #[test]
+    fn operator_and_exclusion_only_queries_respect_include_dht() {
+        let (store, _dir) = Store::open_temp().expect("open temp store");
+        let now = Utc::now().timestamp();
+        let non_dht = torrent(1, "Clean Movie 1080p", 2040, 4_000, 50, now - 10);
+        let non_dht_cam = torrent(2, "Movie CAM 1080p", 2040, 2_000, 5, now - 20);
+        let mut dht_clean = torrent(3, "DHT Clean Release", 2040, 3_000, 10, now - 30);
+        dht_clean.source_id = 1;
+        dht_clean.is_dht = true;
+        let mut dht_cam = torrent(4, "DHT CAM Release", 2040, 1_500, 2, now - 40);
+        dht_cam.source_id = 1;
+        dht_cam.is_dht = true;
+
+        index_torrents(&store, vec![non_dht, non_dht_cam, dht_clean, dht_cam]).expect("seed");
+
+        let exclude_dht = SearchFilters {
+            include_dht: false,
+            ..SearchFilters::default()
+        };
+
+        for raw in ["*", "---"] {
+            let res = search_torrents(&store, &ParsedQuery::parse(raw), &exclude_dht)
+                .expect("operator-only search");
+            assert_eq!(res.total, 2, "query {raw:?} leaked DHT records");
+            assert!(res.items.iter().all(|r| !r.is_dht));
+        }
+
+        let excl = search_torrents(&store, &ParsedQuery::parse("-cam"), &exclude_dht)
+            .expect("exclusion-only search");
+        assert_eq!(excl.total, 1);
+        assert_eq!(excl.items[0].name, "Clean Movie 1080p");
+        assert!(!excl.items[0].is_dht);
+
+        let include_dht = SearchFilters {
+            include_dht: true,
+            ..SearchFilters::default()
+        };
+        let excl_all = search_torrents(&store, &ParsedQuery::parse("-cam"), &include_dht)
+            .expect("exclusion-only search with dht");
+        assert_eq!(excl_all.total, 2);
+
+        // Verify DHT exclusion is pushed into Tantivy before TopDocs truncation.
+        let fields = store.search_fields();
+        let searcher = store.tantivy_reader().searcher();
+        let mut clauses_excl: Vec<(Occur, Box<dyn Query>)> =
+            vec![(Occur::Must, Box::new(AllQuery))];
+        append_filter_clauses(&mut clauses_excl, fields, &exclude_dht, now, true);
+        let hits_excl = searcher
+            .search(&BooleanQuery::new(clauses_excl), &TopDocs::with_limit(100))
+            .expect("tantivy exclude_dht search");
+        assert_eq!(hits_excl.len(), 2);
+
+        let mut clauses_incl: Vec<(Occur, Box<dyn Query>)> =
+            vec![(Occur::Must, Box::new(AllQuery))];
+        append_filter_clauses(&mut clauses_incl, fields, &include_dht, now, false);
+        let hits_incl = searcher
+            .search(&BooleanQuery::new(clauses_incl), &TopDocs::with_limit(100))
+            .expect("tantivy include_dht search");
+        assert_eq!(hits_incl.len(), 4);
     }
 }

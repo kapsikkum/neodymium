@@ -9,6 +9,9 @@ pub const MIN_TORRENT_SIZE: u64 = 1024;
 pub const MAX_TORRENT_SIZE: u64 = 1u64 << 50;
 /// Maximum number of file entries permitted in a multi-file torrent.
 pub const MAX_FILES: usize = 50_000;
+/// Bencode item ceiling for torrent `info` dicts (allows multi-file lists up to `MAX_FILES`
+/// while remaining bounded by `bencode::MAX_BYTES` and `bencode::MAX_DEPTH`).
+const INFO_MAX_BENCODE_ITEMS: usize = 400_000;
 
 /// Validated metadata extracted from a SHA-1-verified bencoded `info` dictionary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,7 +51,7 @@ pub enum InfoError {
 
 /// Parse and validate a SHA-1-verified bencoded `info` dictionary.
 pub fn parse_info_bytes(info_bytes: &[u8]) -> Result<ParsedTorrentInfo, InfoError> {
-    let val = bencode::decode_lenient(info_bytes)?;
+    let val = bencode::decode_lenient_with_max_items(info_bytes, INFO_MAX_BENCODE_ITEMS)?;
     let dict = val.as_dict().ok_or(InfoError::NotADict)?;
 
     let is_private = dict
@@ -237,5 +240,35 @@ mod tests {
             parse_info_bytes(&single_file_info(b"../../..", 4096, None)),
             Err(InfoError::MissingOrEmptyName)
         );
+    }
+
+    #[test]
+    fn parses_multi_file_torrent_with_2000_files() {
+        let mut file_entries = Vec::with_capacity(2_000);
+        for i in 0..2_000 {
+            let mut entry = BTreeMap::new();
+            entry.insert(b"length".to_vec(), BValue::Int(1024));
+            entry.insert(
+                b"path".to_vec(),
+                BValue::List(vec![
+                    BValue::Bytes(b"dir".to_vec()),
+                    BValue::Bytes(format!("file_{i:04}.bin").into_bytes()),
+                ]),
+            );
+            file_entries.push(BValue::Dict(entry));
+        }
+        let mut info = BTreeMap::new();
+        info.insert(b"files".to_vec(), BValue::List(file_entries));
+        info.insert(b"name".to_vec(), BValue::Bytes(b"BigPack".to_vec()));
+
+        let encoded = bencode::encode(&BValue::Dict(info));
+        assert_eq!(
+            bencode::decode_lenient(&encoded),
+            Err(BencodeError::MaxItemsExceeded)
+        );
+        let parsed = parse_info_bytes(&encoded).expect("2000-file info dict should parse");
+        assert_eq!(parsed.name, "BigPack");
+        assert_eq!(parsed.files.len(), 2_000);
+        assert_eq!(parsed.total_size, 2_000 * 1024);
     }
 }

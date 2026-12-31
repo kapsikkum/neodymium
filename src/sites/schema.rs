@@ -11,6 +11,14 @@ use crate::net_safety;
 use crate::sites::magnet::{form_urlencode, percent_encode};
 use crate::taxonomy;
 
+const MAX_PACING_MIN_INTERVAL_MS: u64 = 60_000;
+const MAX_PACING_TIMEOUT_SECS: u64 = 120;
+const MAX_PACING_CONCURRENCY: usize = 16;
+const MAX_DETAIL_DELAY_MS: u64 = 30_000;
+const MAX_DETAIL_FETCHES: usize = 100;
+const MIN_FLARESOLVERR_TIMEOUT_MS: u64 = 1_000;
+const MAX_FLARESOLVERR_TIMEOUT_MS: u64 = 120_000;
+
 fn default_true() -> bool {
     true
 }
@@ -470,48 +478,64 @@ impl SiteDefinition {
             ));
         }
 
-        let base = Url::parse(self.base_url.trim())
-            .map_err(|err| SiteError::InvalidUrl(self.base_url.clone(), err.to_string()))?;
+        let base = Url::parse(self.base_url.trim()).map_err(|err| {
+            SiteError::InvalidUrl(
+                net_safety::redact_url_for_log(&self.base_url),
+                err.to_string(),
+            )
+        })?;
         match base.scheme() {
             "http" | "https" if base.host().is_some() => {}
             _ => {
                 return Err(SiteError::InvalidUrl(
-                    self.base_url.clone(),
+                    net_safety::redact_url_for_log(&self.base_url),
                     "base_url must be an http or https URL with a host".to_string(),
                 ));
             }
         }
 
-        if self.pacing.max_concurrency == 0 {
-            return Err(SiteError::InvalidField(
-                "pacing.max_concurrency must be at least 1".to_string(),
-            ));
+        if self.pacing.max_concurrency == 0 || self.pacing.max_concurrency > MAX_PACING_CONCURRENCY
+        {
+            return Err(SiteError::InvalidField(format!(
+                "pacing.max_concurrency must be between 1 and {MAX_PACING_CONCURRENCY}"
+            )));
         }
-        if self.pacing.timeout_secs == 0 {
-            return Err(SiteError::InvalidField(
-                "pacing.timeout_secs must be at least 1".to_string(),
-            ));
+        if self.pacing.min_interval_ms > MAX_PACING_MIN_INTERVAL_MS {
+            return Err(SiteError::InvalidField(format!(
+                "pacing.min_interval_ms must be at most {MAX_PACING_MIN_INTERVAL_MS}"
+            )));
+        }
+        if self.pacing.timeout_secs == 0 || self.pacing.timeout_secs > MAX_PACING_TIMEOUT_SECS {
+            return Err(SiteError::InvalidField(format!(
+                "pacing.timeout_secs must be between 1 and {MAX_PACING_TIMEOUT_SECS}"
+            )));
         }
 
         if let Some(proxy) = self.network.proxy.as_deref().map(str::trim) {
             if !proxy.is_empty() && !proxy.eq_ignore_ascii_case("global") {
-                net_safety::validate_proxy_or_sidecar_url(proxy)
-                    .map_err(|err| SiteError::InvalidUrl(proxy.to_string(), err.to_string()))?;
+                net_safety::validate_proxy_or_sidecar_url(proxy).map_err(|err| {
+                    SiteError::InvalidUrl(net_safety::redact_url_for_log(proxy), err.to_string())
+                })?;
             }
         }
 
         if let Some(fs) = &self.network.flaresolverr {
             if let Some(fs_url) = fs.url.as_deref().map(str::trim) {
                 if !fs_url.is_empty() {
-                    net_safety::validate_proxy_or_sidecar_url(fs_url).map_err(|err| {
-                        SiteError::InvalidUrl(fs_url.to_string(), err.to_string())
+                    net_safety::validate_flaresolverr_url(fs_url).map_err(|err| {
+                        SiteError::InvalidUrl(
+                            net_safety::redact_url_for_log(fs_url),
+                            err.to_string(),
+                        )
                     })?;
                 }
             }
-            if fs.enabled && fs.max_timeout_ms == 0 {
-                return Err(SiteError::InvalidField(
-                    "network.flaresolverr.max_timeout_ms must be at least 1".to_string(),
-                ));
+            if !(MIN_FLARESOLVERR_TIMEOUT_MS..=MAX_FLARESOLVERR_TIMEOUT_MS)
+                .contains(&fs.max_timeout_ms)
+            {
+                return Err(SiteError::InvalidField(format!(
+                    "network.flaresolverr.max_timeout_ms must be between {MIN_FLARESOLVERR_TIMEOUT_MS} and {MAX_FLARESOLVERR_TIMEOUT_MS}"
+                )));
             }
         }
 
@@ -523,17 +547,45 @@ impl SiteDefinition {
             )));
         }
 
+        if has_unescaped_query_placeholder(&self.request.url) {
+            return Err(SiteError::InvalidField(
+                "request.url must use {{query_encoded}} or {{query_plus}} instead of raw {{query}}"
+                    .to_string(),
+            ));
+        }
+
         let rendered_sample = self.render_url("test");
-        let req_url = Url::parse(&rendered_sample)
-            .map_err(|err| SiteError::InvalidUrl(rendered_sample.clone(), err.to_string()))?;
+        let req_url = Url::parse(&rendered_sample).map_err(|err| {
+            SiteError::InvalidUrl(
+                net_safety::redact_url_for_log(&rendered_sample),
+                err.to_string(),
+            )
+        })?;
         match req_url.scheme() {
             "http" | "https" if req_url.host().is_some() => {}
             _ => {
                 return Err(SiteError::InvalidUrl(
-                    rendered_sample,
+                    net_safety::redact_url_for_log(&rendered_sample),
                     "request.url must render to an http or https URL with a host".to_string(),
                 ));
             }
+        }
+
+        let rendered_probe = self.render_url("x@evil.example/y#z?k=v");
+        let probe_url = Url::parse(&rendered_probe).map_err(|err| {
+            SiteError::InvalidUrl(
+                net_safety::redact_url_for_log(&rendered_probe),
+                format!("request.url failed host-preservation check: {err}"),
+            )
+        })?;
+        if probe_url.scheme() != req_url.scheme()
+            || probe_url.host_str() != req_url.host_str()
+            || probe_url.port_or_known_default() != req_url.port_or_known_default()
+        {
+            return Err(SiteError::InvalidUrl(
+                net_safety::redact_url_for_log(&rendered_probe),
+                "query substitution must not alter request.url scheme, host, or port".to_string(),
+            ));
         }
 
         if self.response.format == ResponseFormat::Html {
@@ -551,6 +603,16 @@ impl SiteDefinition {
                 return Err(SiteError::InvalidField(
                     "response.detail is only supported for html format".to_string(),
                 ));
+            }
+            if detail.delay_ms > MAX_DETAIL_DELAY_MS {
+                return Err(SiteError::InvalidField(format!(
+                    "response.detail.delay_ms must be at most {MAX_DETAIL_DELAY_MS}"
+                )));
+            }
+            if detail.max_fetches > MAX_DETAIL_FETCHES {
+                return Err(SiteError::InvalidField(format!(
+                    "response.detail.max_fetches must be at most {MAX_DETAIL_FETCHES}"
+                )));
             }
             validate_css_selector(&detail.url_selector)?;
         }
@@ -609,8 +671,9 @@ impl SiteDefinition {
         Ok(())
     }
 
-    /// Render `request.url` in a single pass, replacing `{{base_url}}`, `{{query}}`,
-    /// `{{query_encoded}}`, and `{{query_plus}}` without recursive re-substitution.
+    /// Render `request.url` in a single pass, replacing `{{base_url}}`, `{{query_encoded}}`,
+    /// `{{query_plus}}`, and (for callers bypassing `validate()`) `{{query}}` without recursive
+    /// re-substitution.
     pub fn render_url(&self, query: &str) -> String {
         let base_trimmed = self.base_url.trim().trim_end_matches('/');
         let encoded = percent_encode(query);
@@ -643,6 +706,21 @@ impl SiteDefinition {
         out.push_str(rest);
         out
     }
+}
+
+fn has_unescaped_query_placeholder(template: &str) -> bool {
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            break;
+        };
+        if after_open[..end].trim() == "query" {
+            return true;
+        }
+        rest = &after_open[end + 2..];
+    }
+    false
 }
 
 /// Validate that a site slug matches `[a-z0-9_-]+` and is not reserved (`"dht"`).

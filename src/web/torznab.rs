@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::net::SocketAddr;
 
 use axum::extract::{RawQuery, State};
 use axum::http::header::CONTENT_TYPE;
@@ -11,7 +12,9 @@ use crate::auth::{self, ApiScope};
 use crate::db::TorrentRecord;
 use crate::taxonomy;
 use crate::torrents::{self, ParsedQuery, SearchFilters, SortDir, SortField};
-use crate::web::middleware::{extract_api_key, parse_lowercase_query, request_base_url};
+use crate::web::middleware::{
+    extract_api_key, parse_lowercase_query, request_base_url, OptionalConnectInfo,
+};
 use crate::web::state::AppState;
 
 const XML_CONTENT_TYPE: &str = "application/xml; charset=utf-8";
@@ -20,6 +23,7 @@ const DEFAULT_TORZNAB_LIMIT: usize = 100;
 /// Handle `GET /api` and `GET /api/torznab` Torznab XML requests.
 pub async fn handle_torznab(
     State(state): State<AppState>,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
@@ -69,7 +73,7 @@ pub async fn handle_torznab(
         "details" | "getnfo" | "get" | "cartadd" | "cartdel" | "comments" | "commentadd"
         | "register" | "user" => xml_error(203, "Function not available"),
         "search" | "tvsearch" | "movie" | "music" | "audio" | "book" => {
-            handle_search_func(&state, &headers, &params, &func).await
+            handle_search_func(&state, connect_info, &headers, &params, &func).await
         }
         _ => xml_error(202, "No such function"),
     }
@@ -77,11 +81,12 @@ pub async fn handle_torznab(
 
 async fn handle_search_func(
     state: &AppState,
+    connect_info: Option<SocketAddr>,
     headers: &HeaderMap,
     params: &HashMap<String, String>,
     func: &str,
 ) -> Response {
-    let base_url = request_base_url(headers);
+    let base_url = request_base_url(headers, connect_info, &state.config.trusted_proxies);
     let term = build_search_term(func, params);
 
     if term.is_none() && has_unsupported_id_param(params) {

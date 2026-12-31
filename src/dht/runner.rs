@@ -19,6 +19,7 @@ use crate::torrents::{self, OutboxCommitterHandle};
 const EPHEMERAL_MAX_PPS: u32 = 10;
 const EPHEMERAL_PACKET_BUDGET: u32 = 15;
 const EPHEMERAL_DEADLINE: Duration = Duration::from_secs(5);
+const EPHEMERAL_SCRAPE_BUDGET: Duration = Duration::from_secs(2);
 const EPHEMERAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const STATS_EMIT_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -193,8 +194,7 @@ impl DhtRunner {
     async fn apply_config(&self, eff: EffectiveDhtConfig) -> Result<(), DhtError> {
         let mut inner = self.inner.lock().await;
         if let Some(prev) = inner.active.take() {
-            let _ = prev.shutdown_tx.send(true);
-            let _ = tokio::time::timeout(Duration::from_secs(5), prev.handle).await;
+            stop_active_crawler(prev).await;
         }
 
         if !eff.enabled {
@@ -202,9 +202,19 @@ impl DhtRunner {
             return Ok(());
         }
 
-        let transport: Arc<dyn Transport> = match &self.transport_factory {
-            Some(factory) => factory()?,
-            None => Arc::new(UdpTransport::bind(self.dht_bind_addr).await?),
+        let transport_res: Result<Arc<dyn Transport>, DhtError> = match &self.transport_factory {
+            Some(factory) => factory(),
+            None => UdpTransport::bind(self.dht_bind_addr)
+                .await
+                .map(|t| Arc::new(t) as Arc<dyn Transport>)
+                .map_err(DhtError::from),
+        };
+        let transport = match transport_res {
+            Ok(t) => t,
+            Err(err) => {
+                self.stats.set_config(false, EffectiveDhtConfig::default());
+                return Err(err);
+            }
         };
         let node = Arc::new(DhtNode::new(
             transport,
@@ -253,8 +263,7 @@ impl DhtRunner {
             let _ = tx.send(true);
         }
         if let Some(active) = active {
-            let _ = active.shutdown_tx.send(true);
-            let _ = tokio::time::timeout(Duration::from_secs(5), active.handle).await;
+            stop_active_crawler(active).await;
         }
         if let Some(handle) = ticker_handle {
             let _ = handle.await;
@@ -341,7 +350,9 @@ impl DhtRunner {
         }
         seed_nodes.truncate(6);
 
-        let scrape = crawler::scrape_swarm_on_nodes(&node, info_hash, &seed_nodes, deadline).await;
+        let scrape_deadline = deadline.min(Instant::now() + EPHEMERAL_SCRAPE_BUDGET);
+        let scrape =
+            crawler::scrape_swarm_concurrent(&node, info_hash, &seed_nodes, scrape_deadline).await;
 
         let mut fetched_files = None;
         if rec.files.is_empty() {
@@ -412,6 +423,19 @@ impl DhtRunner {
             .await?;
         Ok(updated)
     }
+}
+
+async fn stop_active_crawler(mut prev: ActiveCrawler) {
+    let _ = prev.shutdown_tx.send(true);
+    if tokio::time::timeout(Duration::from_secs(5), &mut prev.handle)
+        .await
+        .is_err()
+    {
+        prev.handle.abort();
+        let _ = tokio::time::timeout(Duration::from_millis(500), &mut prev.handle).await;
+    }
+    // Drop node/table handles deterministically before any socket rebind.
+    drop(prev);
 }
 
 #[cfg(test)]
@@ -550,6 +574,63 @@ mod tests {
             .unwrap();
         assert!(!off.running);
         assert_eq!(off.preset, "off");
+
+        runner.shutdown().await;
+        let _ = comm_stop_tx.send(true);
+        committer.wait_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn apply_config_clears_running_state_on_bind_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (store, _dir) = Store::open_temp().unwrap();
+        let (comm_stop_tx, comm_stop_rx) = watch::channel(false);
+        let committer = torrents::spawn_outbox_committer(
+            store.clone(),
+            Duration::from_secs(10),
+            10,
+            comm_stop_rx,
+        );
+
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let fail_flag = Arc::clone(&fail_next);
+        let factory: TransportFactory = Arc::new(move || {
+            if fail_flag.load(Ordering::Acquire) {
+                return Err(DhtError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    "simulated bind failure",
+                )));
+            }
+            Ok(Arc::new(FakeTransport::new(None)) as Arc<dyn Transport>)
+        });
+
+        let runner = DhtRunner::start_offline(store, committer.clone(), factory, Vec::new()).await;
+
+        let started = runner
+            .update_settings(DhtSettingsRecord {
+                enabled: true,
+                preset: "gentle".to_string(),
+                max_pps: 20,
+                max_fetches: 8,
+                updated_at: 0,
+            })
+            .await
+            .expect("initial start succeeds");
+        assert!(started.running);
+
+        fail_next.store(true, Ordering::Release);
+        let err = runner
+            .update_settings(DhtSettingsRecord {
+                enabled: true,
+                preset: "custom".to_string(),
+                max_pps: 40,
+                max_fetches: 16,
+                updated_at: 0,
+            })
+            .await;
+        assert!(err.is_err());
+        assert!(!runner.status().running);
 
         runner.shutdown().await;
         let _ = comm_stop_tx.send(true);

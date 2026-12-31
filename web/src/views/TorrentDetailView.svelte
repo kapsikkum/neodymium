@@ -42,8 +42,8 @@
   let editName = $state('');
   let editCategory = $state('');
   let editDescription = $state('');
-  let editSeeders = $state('');
-  let editLeechers = $state('');
+  let editSeeders = $state<string | number | null>('');
+  let editLeechers = $state<string | number | null>('');
   let savingEdit = $state(false);
 
   const returnToRaw =
@@ -98,18 +98,22 @@
     editLeechers = rec.leechers !== null ? String(rec.leechers) : '';
   }
 
-  async function loadDetail(torrentId: number) {
+  async function loadDetail(torrentId: number, signal: AbortSignal) {
     loading = true;
     error = null;
     try {
-      const rec = await apiFetch<TorrentDetailDto>(`/api/v1/torrents/${torrentId}`);
+      const rec = await apiFetch<TorrentDetailDto>(`/api/v1/torrents/${torrentId}`, { signal });
+      if (signal.aborted) return;
       torrent = rec;
       syncEditForm(rec);
     } catch (err) {
+      if (signal.aborted) return;
       torrent = null;
       error = err instanceof ApiError ? err.message : 'Failed to load torrent';
     } finally {
-      loading = false;
+      if (!signal.aborted) {
+        loading = false;
+      }
     }
   }
 
@@ -130,6 +134,19 @@
     }
   }
 
+  function parseOptionalNonNegInt(raw: string | number | null, label: string): number | undefined {
+    const trimmed = String(raw ?? '').trim();
+    if (trimmed === '') return undefined;
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error(`${label} must be a non-negative integer`);
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || !Number.isSafeInteger(parsed) || parsed < 0) {
+      throw new Error(`${label} must be a non-negative integer`);
+    }
+    return parsed;
+  }
+
   async function saveAdminEdit(e: SubmitEvent) {
     e.preventDefault();
     if (!torrent || savingEdit) return;
@@ -140,8 +157,10 @@
         description: editDescription,
       };
       if (editCategory) payload.category_id = Number.parseInt(editCategory, 10);
-      if (editSeeders.trim() !== '') payload.seeders = Number.parseInt(editSeeders, 10);
-      if (editLeechers.trim() !== '') payload.leechers = Number.parseInt(editLeechers, 10);
+      const seeders = parseOptionalNonNegInt(editSeeders, 'Seeders');
+      if (seeders !== undefined) payload.seeders = seeders;
+      const leechers = parseOptionalNonNegInt(editLeechers, 'Leechers');
+      if (leechers !== undefined) payload.leechers = leechers;
 
       const updated = await apiFetch<TorrentDetailDto>(`/api/v1/torrents/${torrent.id}`, {
         method: 'PATCH',
@@ -152,7 +171,10 @@
       editOpen = false;
       pushToast('Torrent updated', 'ok');
     } catch (err) {
-      pushToast(err instanceof ApiError ? err.message : 'Update failed', 'error');
+      pushToast(
+        err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Update failed',
+        'error',
+      );
     } finally {
       savingEdit = false;
     }
@@ -185,9 +207,16 @@
 
   $effect(() => {
     const currentId = id;
+    const controller = new AbortController();
     untrack(() => {
-      void loadDetail(currentId);
+      editOpen = false;
+      fileFilter = '';
+      copiedField = null;
+      void loadDetail(currentId, controller.signal);
     });
+    return () => {
+      controller.abort();
+    };
   });
 </script>
 
@@ -478,7 +507,7 @@
                   </td>
                 </tr>
               {:else}
-                {#each filteredFiles as f (f.path + ':' + f.size)}
+                {#each filteredFiles as f, i (`${f.path}:${f.size}:${i}`)}
                   <tr>
                     <td class="mono file-path">
                       <Icon name="file" size={14} class="file-icon" />

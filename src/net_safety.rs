@@ -63,18 +63,78 @@ fn is_globally_routable_ipv6(ip: Ipv6Addr) -> bool {
     let blocked = ip.is_unspecified() // ::
         || ip.is_loopback() // ::1
         || ip.is_multicast() // ff00::/8
-        || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 (link-local)
+        || segs[0..6] == [0; 6] // ::/96 (deprecated IPv4-compatible)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0; 4]) // 64:ff9b::/96 (NAT64 well-known)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001) // 64:ff9b:1::/48 (NAT64 local-use)
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0) // 100::/64 (discard-only)
+        || (segs[0] == 0x2001 && segs[1] == 0x0000) // 2001::/32 (Teredo)
+        || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000) // 2001:2::/48 (benchmarking)
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 (documentation)
+        || segs[0] == 0x2002 // 2002::/16 (6to4)
         || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 (ULA)
-        || (segs[0] == 0x2001 && segs[1] == 0x0db8); // 2001:db8::/32 (documentation)
+        || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 (link-local)
+        || (segs[0] & 0xffc0) == 0xfec0; // fec0::/10 (site-local)
     !blocked
 }
 
-fn is_disallowed_hostname(host: &str) -> bool {
+fn is_link_local_or_metadata_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 0 // 0.0.0.0/8 (unspecified / "this network")
+        || (a == 169 && b == 254) // 169.254.0.0/16 (link-local / cloud metadata)
+        || ip.is_multicast() // 224.0.0.0/4
+}
+
+fn is_link_local_or_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_link_local_or_metadata_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_link_local_or_metadata_ipv4(mapped_v4);
+            }
+            let segs = v6.segments();
+            v6.is_unspecified() // ::
+                || v6.is_multicast() // ff00::/8
+                || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 (link-local)
+                || (segs[0..6] == [0; 6] && !v6.is_loopback()) // deprecated IPv4-compatible ::/96
+                || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) // AWS EC2 IPv6 IMDS (fd00:ec2::254)
+        }
+    }
+}
+
+pub(crate) fn is_disallowed_hostname(host: &str) -> bool {
     let normalized = host.trim_end_matches('.').to_ascii_lowercase();
     normalized == "localhost"
         || normalized.ends_with(".localhost")
         || normalized.ends_with(".local")
         || normalized.ends_with(".internal")
+}
+
+fn is_disallowed_sidecar_hostname(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    normalized == "metadata.google.internal"
+        || normalized.ends_with(".metadata.google.internal")
+        || normalized == "metadata.goog"
+}
+
+/// Redact credentials and query parameters from a URL string for safe logging and errors.
+pub fn redact_url_for_log(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match Url::parse(trimmed) {
+        Ok(mut url) => {
+            let had_user = !url.username().is_empty();
+            let had_pass = url.password().is_some();
+            if had_user && url.set_username("").is_err() {
+                return "<redacted-url>".to_string();
+            }
+            if had_pass && url.set_password(None).is_err() {
+                return "<redacted-url>".to_string();
+            }
+            url.set_query(None);
+            url.to_string()
+        }
+        Err(_) if trimmed.contains('@') || trimmed.contains('?') => "<redacted-url>".to_string(),
+        Err(_) => trimmed.to_string(),
+    }
 }
 
 fn strip_ipv6_brackets(host: &str) -> &str {
@@ -87,7 +147,7 @@ fn strip_ipv6_brackets(host: &str) -> &str {
 pub fn validate_public_url(raw_url: &str) -> Result<Url, NetSafetyError> {
     let trimmed = raw_url.trim();
     let url = Url::parse(trimmed).map_err(|err| NetSafetyError::InvalidUrl {
-        url: trimmed.to_string(),
+        url: redact_url_for_log(trimmed),
         reason: err.to_string(),
     })?;
 
@@ -172,49 +232,169 @@ pub async fn resolve_and_validate_host(
     Ok(addrs)
 }
 
+/// Resolve `host:port` for an admin-configured sidecar, allowing loopback/RFC1918/LAN
+/// while rejecting link-local, cloud metadata, unspecified, and multicast addresses.
+pub async fn resolve_and_validate_sidecar_host(
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, NetSafetyError> {
+    let clean_host = strip_ipv6_brackets(host.trim()).trim_end_matches('.');
+    if clean_host.is_empty() {
+        return Err(NetSafetyError::EmptyHost);
+    }
+
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        if is_link_local_or_metadata_ip(ip) {
+            return Err(NetSafetyError::NonPublicIp(ip));
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    if is_disallowed_sidecar_hostname(clean_host) {
+        return Err(NetSafetyError::DisallowedHost(host.to_string()));
+    }
+
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, port))
+        .await
+        .map_err(|err| NetSafetyError::DnsResolutionFailed {
+            host: host.to_string(),
+            reason: err.to_string(),
+        })?
+        .collect();
+
+    if addrs.is_empty() {
+        return Err(NetSafetyError::NoResolvedAddresses(host.to_string()));
+    }
+
+    for addr in &addrs {
+        if is_link_local_or_metadata_ip(addr.ip()) {
+            return Err(NetSafetyError::NonPublicIp(addr.ip()));
+        }
+    }
+
+    Ok(addrs)
+}
+
 /// Validate an admin-configured proxy or sidecar (e.g. FlareSolverr) endpoint URL.
 ///
 /// Permits `http`, `https`, `socks5`, and `socks5h` schemes, including LAN or
-/// container hostnames and private IP addresses.
+/// container hostnames and private IP addresses, while rejecting link-local,
+/// cloud metadata, unspecified, and multicast targets.
 pub fn validate_proxy_or_sidecar_url(raw_url: &str) -> Result<Url, NetSafetyError> {
+    validate_sidecar_url_with_schemes(raw_url, true)
+}
+
+/// Validate an admin-configured FlareSolverr endpoint URL.
+///
+/// Permits only `http` and `https` schemes and applies the same link-local,
+/// cloud metadata, unspecified, and multicast rejections as [`validate_proxy_or_sidecar_url`].
+pub fn validate_flaresolverr_url(raw_url: &str) -> Result<Url, NetSafetyError> {
+    validate_sidecar_url_with_schemes(raw_url, false)
+}
+
+fn validate_sidecar_url_with_schemes(
+    raw_url: &str,
+    allow_socks: bool,
+) -> Result<Url, NetSafetyError> {
     let trimmed = raw_url.trim();
     let url = Url::parse(trimmed).map_err(|err| NetSafetyError::InvalidUrl {
-        url: trimmed.to_string(),
+        url: redact_url_for_log(trimmed),
         reason: err.to_string(),
     })?;
 
     match url.scheme() {
-        "http" | "https" | "socks5" | "socks5h" => {}
+        "http" | "https" => {}
+        "socks5" | "socks5h" if allow_socks => {}
         other => return Err(NetSafetyError::DisallowedScheme(other.to_string())),
     }
 
-    match url.host() {
-        Some(Host::Domain(domain)) if domain.trim_end_matches('.').is_empty() => {
-            return Err(NetSafetyError::EmptyHost);
+    let host = url.host().ok_or(NetSafetyError::EmptyHost)?;
+    match host {
+        Host::Ipv4(v4) => {
+            let ip = IpAddr::V4(v4);
+            if is_link_local_or_metadata_ip(ip) {
+                return Err(NetSafetyError::NonPublicIp(ip));
+            }
         }
-        Some(_) => {}
-        None => return Err(NetSafetyError::EmptyHost),
+        Host::Ipv6(v6) => {
+            let ip = IpAddr::V6(v6);
+            if is_link_local_or_metadata_ip(ip) {
+                return Err(NetSafetyError::NonPublicIp(ip));
+            }
+        }
+        Host::Domain(domain) => {
+            let trimmed_domain = domain.trim_end_matches('.');
+            if trimmed_domain.is_empty() {
+                return Err(NetSafetyError::EmptyHost);
+            }
+            if is_disallowed_sidecar_hostname(trimmed_domain) {
+                return Err(NetSafetyError::DisallowedHost(domain.to_string()));
+            }
+            if let Ok(ip) = trimmed_domain.parse::<IpAddr>() {
+                if is_link_local_or_metadata_ip(ip) {
+                    return Err(NetSafetyError::NonPublicIp(ip));
+                }
+            }
+        }
     }
 
     Ok(url)
 }
 
+#[derive(Debug, Clone, Default)]
+enum DnsPolicy {
+    #[default]
+    PublicOnly,
+    PublicExceptSidecarHost(String),
+    AllowSidecar,
+    AllowPrivate,
+}
+
+fn normalize_host_for_policy(host: &str) -> String {
+    strip_ipv6_brackets(host.trim())
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
 /// DNS resolver for `reqwest::Client` that rejects non-public IP addresses on
-/// hostname lookups unless explicitly constructed with `allow_private()`.
+/// hostname lookups unless explicitly constructed with `for_proxy_host()`,
+/// `allow_sidecar()`, or `allow_private()`.
 ///
 /// Note: `reqwest` bypasses DNS resolvers for raw IP literals, so callers
 /// should also validate initial request URLs and redirect targets with
 /// [`validate_public_url`].
 #[derive(Debug, Clone, Default)]
 pub struct SafeDnsResolver {
-    allow_private: bool,
+    policy: DnsPolicy,
 }
 
 impl SafeDnsResolver {
     /// Construct a resolver that enforces public-IP checks on all resolutions.
     pub fn new() -> Self {
         Self {
-            allow_private: false,
+            policy: DnsPolicy::PublicOnly,
+        }
+    }
+
+    /// Construct a resolver that enforces public-IP checks on all lookups except
+    /// `host`, which uses sidecar validation (allowing loopback/RFC1918/LAN
+    /// while blocking link-local, cloud metadata, unspecified, and multicast targets).
+    pub fn for_proxy_host(host: impl Into<String>) -> Self {
+        let normalized = normalize_host_for_policy(&host.into());
+        if normalized.is_empty() {
+            Self::new()
+        } else {
+            Self {
+                policy: DnsPolicy::PublicExceptSidecarHost(normalized),
+            }
+        }
+    }
+
+    /// Construct a resolver that permits loopback/RFC1918/LAN addresses while
+    /// still blocking link-local, cloud metadata, unspecified, and multicast targets.
+    pub fn allow_sidecar() -> Self {
+        Self {
+            policy: DnsPolicy::AllowSidecar,
         }
     }
 
@@ -223,7 +403,7 @@ impl SafeDnsResolver {
     /// Intended only for offline test harnesses such as `wiremock` on `127.0.0.1`.
     pub fn allow_private() -> Self {
         Self {
-            allow_private: true,
+            policy: DnsPolicy::AllowPrivate,
         }
     }
 }
@@ -231,37 +411,54 @@ impl SafeDnsResolver {
 impl Resolve for SafeDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
-        let allow_private = self.allow_private;
+        let policy = self.policy.clone();
         let fut: Pin<Box<dyn Future<Output = _> + Send>> = Box::pin(async move {
-            let addrs = if allow_private {
-                let clean_host = strip_ipv6_brackets(host.trim()).trim_end_matches('.');
-                if clean_host.is_empty() {
-                    return Err(Box::new(NetSafetyError::EmptyHost)
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-                if let Ok(ip) = clean_host.parse::<IpAddr>() {
-                    vec![SocketAddr::new(ip, 0)]
-                } else {
-                    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, 0))
-                        .await
-                        .map_err(|err| {
-                            Box::new(NetSafetyError::DnsResolutionFailed {
-                                host: host.clone(),
-                                reason: err.to_string(),
-                            })
-                                as Box<dyn std::error::Error + Send + Sync>
-                        })?
-                        .collect();
-                    if resolved.is_empty() {
-                        return Err(Box::new(NetSafetyError::NoResolvedAddresses(host))
+            let addrs = match policy {
+                DnsPolicy::AllowPrivate => {
+                    let clean_host = strip_ipv6_brackets(host.trim()).trim_end_matches('.');
+                    if clean_host.is_empty() {
+                        return Err(Box::new(NetSafetyError::EmptyHost)
                             as Box<dyn std::error::Error + Send + Sync>);
                     }
-                    resolved
+                    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+                        vec![SocketAddr::new(ip, 0)]
+                    } else {
+                        let resolved: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, 0))
+                            .await
+                            .map_err(|err| {
+                                Box::new(NetSafetyError::DnsResolutionFailed {
+                                    host: host.clone(),
+                                    reason: err.to_string(),
+                                })
+                                    as Box<dyn std::error::Error + Send + Sync>
+                            })?
+                            .collect();
+                        if resolved.is_empty() {
+                            return Err(Box::new(NetSafetyError::NoResolvedAddresses(host))
+                                as Box<dyn std::error::Error + Send + Sync>);
+                        }
+                        resolved
+                    }
                 }
-            } else {
-                resolve_and_validate_host(&host, 0)
+                DnsPolicy::AllowSidecar => resolve_and_validate_sidecar_host(&host, 0)
                     .await
-                    .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                    .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?,
+                DnsPolicy::PublicExceptSidecarHost(allowed_host) => {
+                    if normalize_host_for_policy(&host) == allowed_host {
+                        resolve_and_validate_sidecar_host(&host, 0)
+                            .await
+                            .map_err(|err| {
+                                Box::new(err) as Box<dyn std::error::Error + Send + Sync>
+                            })?
+                    } else {
+                        resolve_and_validate_host(&host, 0).await.map_err(|err| {
+                            Box::new(err) as Box<dyn std::error::Error + Send + Sync>
+                        })?
+                    }
+                }
+                DnsPolicy::PublicOnly => resolve_and_validate_host(&host, 0)
+                    .await
+                    .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?,
             };
 
             let iter: Addrs = Box::new(addrs.into_iter());
@@ -346,6 +543,16 @@ mod tests {
             "fc00::1",
             "fd12:3456:789a::1",
             "2001:db8::1",
+            "::127.0.0.1",
+            "::2",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::1.1.1.1",
+            "64:ff9b:1::1",
+            "100::1",
+            "2001::1",
+            "2001:2::1",
+            "2002:7f00:1::1",
+            "fec0::1",
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.5",
             "::ffff:169.254.169.254",
@@ -427,12 +634,77 @@ mod tests {
             "socks4://127.0.0.1:1080",
             "socks5:///no-host",
             "http://",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fe80::1]:8191/v1",
+            "http://0.0.0.0:8191/v1",
+            "http://[::]:8191/v1",
+            "http://224.0.0.1:8191/v1",
+            "http://[ff02::1]:8191/v1",
+            "http://[::ffff:169.254.169.254]/v1",
+            "http://[fd00:ec2::254]/",
+            "http://metadata.google.internal/computeMetadata/v1/",
             "not a url",
         ];
         for raw in rejected {
             assert!(
                 validate_proxy_or_sidecar_url(raw).is_err(),
                 "expected {raw:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_flaresolverr_urls_and_redacts_secrets() {
+        assert!(validate_flaresolverr_url("http://127.0.0.1:8191/v1").is_ok());
+        assert!(validate_flaresolverr_url("https://flaresolverr.local:8191/v1").is_ok());
+        for bad in [
+            "socks5://127.0.0.1:1080",
+            "socks5h://gluetun:1080",
+            "http://169.254.169.254/v1",
+            "http://metadata.google.internal/v1",
+            "http://[fe80::1]:8191/v1",
+            "http://[fd00:ec2::254]/v1",
+            "http://0.0.0.0:8191/v1",
+        ] {
+            assert!(
+                validate_flaresolverr_url(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+
+        assert_eq!(
+            redact_url_for_log("http://alice:s3cr3t@example.com:8080/search?apikey=xyz&q=dune"),
+            "http://example.com:8080/search"
+        );
+        assert_eq!(
+            redact_url_for_log("socks5://user:pass@gluetun:1080"),
+            "socks5://gluetun:1080"
+        );
+        assert_eq!(
+            redact_url_for_log("not a url?token=secret"),
+            "<redacted-url>"
+        );
+        assert_eq!(redact_url_for_log("not a url@host"), "<redacted-url>");
+        assert_eq!(redact_url_for_log("plain-error"), "plain-error");
+    }
+
+    #[tokio::test]
+    async fn resolve_and_validate_sidecar_host_blocks_metadata_and_allows_loopback() {
+        assert!(resolve_and_validate_sidecar_host("127.0.0.1", 8191)
+            .await
+            .is_ok());
+        for bad in [
+            "169.254.169.254",
+            "[fe80::1]",
+            "0.0.0.0",
+            "[::]",
+            "224.0.0.1",
+            "fd00:ec2::254",
+            "metadata.google.internal",
+        ] {
+            assert!(
+                resolve_and_validate_sidecar_host(bad, 80).await.is_err(),
+                "expected {bad:?} to be blocked"
             );
         }
     }
@@ -508,5 +780,42 @@ mod tests {
             .await
             .expect("allow_private should reach wiremock via ip");
         assert_eq!(resp_ip.status(), reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn safe_dns_resolver_for_proxy_host_only_relaxes_matching_host() {
+        let resolver = SafeDnsResolver::for_proxy_host("LOCALHOST.");
+
+        let allowed_name: Name = "localhost".parse().expect("valid dns name");
+        let addrs: Vec<SocketAddr> = resolver
+            .resolve(allowed_name)
+            .await
+            .expect("configured proxy host localhost should resolve")
+            .collect();
+        assert!(!addrs.is_empty());
+
+        let allowed_trailing: Name = "localhost.".parse().expect("valid dns name");
+        assert!(resolver.resolve(allowed_trailing).await.is_ok());
+
+        for blocked in [
+            "api.localhost",
+            "other.local",
+            "127.0.0.1",
+            "metadata.google.internal",
+        ] {
+            let name: Name = blocked.parse().expect("valid host");
+            assert!(
+                resolver.resolve(name).await.is_err(),
+                "expected {blocked:?} to be rejected by proxy-host resolver"
+            );
+        }
+
+        let metadata_resolver = SafeDnsResolver::for_proxy_host("metadata.google.internal");
+        let meta_name: Name = "metadata.google.internal".parse().expect("valid dns name");
+        assert!(metadata_resolver.resolve(meta_name).await.is_err());
+
+        let empty_resolver = SafeDnsResolver::for_proxy_host("");
+        let localhost_name: Name = "localhost".parse().expect("valid dns name");
+        assert!(empty_resolver.resolve(localhost_name).await.is_err());
     }
 }

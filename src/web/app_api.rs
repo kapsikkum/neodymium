@@ -28,10 +28,12 @@ use crate::web::middleware::{
 use crate::web::state::AppState;
 
 const REFRESH_STALE_SECS: i64 = 300;
+const REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 const DHT_LATEST_LIMIT: usize = 100;
 const WIRE_LATEST_LIMIT: usize = 10;
 const DEFAULT_TORRENTS_LIMIT: usize = 50;
 const MAX_TORRENTS_LIMIT: usize = 100;
+const MAX_TORRENTS_OFFSET: usize = 100_000;
 
 #[derive(Serialize)]
 pub struct HealthResponse {
@@ -311,9 +313,9 @@ pub async fn auth_setup(
     headers: HeaderMap,
     Json(body): Json<AuthCredentialsRequest>,
 ) -> Result<Response, ApiError> {
-    verify_origin_against_host(&headers)?;
+    verify_origin_against_host(&headers, connect_info, &state.config.trusted_proxies)?;
 
-    let ip = extract_client_ip(&headers, connect_info).to_string();
+    let ip = extract_client_ip(&headers, connect_info, &state.config.trusted_proxies).to_string();
     let ua = extract_user_agent(&headers);
 
     let (user, session_token, session_rec, created_key) = state
@@ -339,7 +341,13 @@ pub async fn auth_setup(
         })
         .await??;
 
-    let cookie_val = build_session_cookie(&session_token, &headers);
+    let cookie_val = build_session_cookie(
+        &session_token,
+        &headers,
+        connect_info,
+        &state.config.trusted_proxies,
+        state.config.cookie_secure,
+    );
     let mut resp = Json(SetupResponse {
         user: UserDto::from(&user),
         csrf_token: session_rec.csrf_token,
@@ -357,12 +365,13 @@ pub async fn auth_login(
     headers: HeaderMap,
     Json(body): Json<AuthCredentialsRequest>,
 ) -> Result<Response, ApiError> {
-    verify_origin_against_host(&headers)?;
+    verify_origin_against_host(&headers, connect_info, &state.config.trusted_proxies)?;
 
-    let ip = extract_client_ip(&headers, connect_info);
-    if let Err(retry_after) = state.rate_limiter.check(ip) {
-        return Err(ApiError::too_many_requests(retry_after));
-    }
+    let ip = extract_client_ip(&headers, connect_info, &state.config.trusted_proxies);
+    let attempt = match state.rate_limiter.try_begin(ip) {
+        Ok(guard) => guard,
+        Err(retry_after) => return Err(ApiError::too_many_requests(retry_after)),
+    };
 
     let username = body.username;
     let password = body.password;
@@ -372,11 +381,11 @@ pub async fn auth_login(
         .await??;
 
     let Some(user) = user_opt else {
-        state.rate_limiter.record_failure(ip);
+        attempt.record_failure();
         return Err(ApiError::unauthorized("invalid username or password"));
     };
 
-    state.rate_limiter.record_success(ip);
+    attempt.record_success();
     let ip_str = ip.to_string();
     let ua = extract_user_agent(&headers);
     let user_id = user.id;
@@ -386,7 +395,13 @@ pub async fn auth_login(
         .blocking(move |s| Ok(auth::create_session(&s, user_id, Some(ip_str), ua)))
         .await??;
 
-    let cookie_val = build_session_cookie(&raw_token, &headers);
+    let cookie_val = build_session_cookie(
+        &raw_token,
+        &headers,
+        connect_info,
+        &state.config.trusted_proxies,
+        state.config.cookie_secure,
+    );
     let mut resp = Json(LoginResponse {
         user: UserDto::from(&user),
         csrf_token: session.csrf_token,
@@ -399,12 +414,13 @@ pub async fn auth_login(
 /// `POST /api/v1/auth/logout`
 pub async fn auth_logout(
     State(state): State<AppState>,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let Some((session, _)) = extract_session(&state, &headers).await? else {
         return Err(ApiError::unauthorized("authentication required"));
     };
-    verify_origin_against_host(&headers)?;
+    verify_origin_against_host(&headers, connect_info, &state.config.trusted_proxies)?;
     verify_session_csrf(&session, &headers)?;
 
     if let Some(raw_token) = extract_session_token(&headers) {
@@ -415,7 +431,15 @@ pub async fn auth_logout(
     }
 
     let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
-    attach_cookie(&mut resp, build_clear_session_cookie(&headers));
+    attach_cookie(
+        &mut resp,
+        build_clear_session_cookie(
+            &headers,
+            connect_info,
+            &state.config.trusted_proxies,
+            state.config.cookie_secure,
+        ),
+    );
     Ok(resp)
 }
 
@@ -549,7 +573,7 @@ pub async fn list_or_search_torrents(
         let include_dht = parse_opt_bool(query.include_dht.as_deref())?.unwrap_or(false);
         let page = parse_page_param(query.page.as_deref())?;
         let limit = parse_limit_param(query.limit.as_deref())?;
-        let offset = page.saturating_sub(1).saturating_mul(limit);
+        let offset = compute_bounded_offset(page, limit)?;
         let now = Utc::now().timestamp();
 
         let (result, source_map) = state
@@ -665,7 +689,7 @@ pub async fn list_or_search_torrents(
     let page = parse_page_param(query.page.as_deref())?;
     let limit = parse_limit_param(query.limit.as_deref())?;
 
-    let offset = page.saturating_sub(1).saturating_mul(limit);
+    let offset = compute_bounded_offset(page, limit)?;
 
     let (result, source_map) = state
         .store
@@ -749,7 +773,7 @@ pub async fn get_torrent_detail(
     let needs_refresh = rec
         .last_scraped_at
         .is_none_or(|ts| now.saturating_sub(ts) > REFRESH_STALE_SECS);
-    if needs_refresh {
+    if needs_refresh && state.try_claim_refresh(id, REFRESH_COOLDOWN) {
         let dht = state.dht.clone();
         tokio::spawn(async move {
             if let Err(err) = dht.refresh_torrent(id).await {
@@ -764,10 +788,11 @@ pub async fn get_torrent_detail(
 /// `POST /api/v1/torrents/{id}/refresh`
 pub async fn refresh_torrent(
     State(state): State<AppState>,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     Path(id): Path<u64>,
     headers: HeaderMap,
 ) -> Result<Json<TorrentDetailDto>, ApiError> {
-    require_ui_action(&state, &headers).await?;
+    require_ui_action(&state, &headers, connect_info).await?;
 
     let rec_opt = state.dht.refresh_torrent(id).await?;
     let Some(rec) = rec_opt else {
@@ -785,11 +810,12 @@ pub async fn refresh_torrent(
 /// `PATCH /api/v1/torrents/{id}`
 pub async fn patch_torrent(
     State(state): State<AppState>,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     Path(id): Path<u64>,
     headers: HeaderMap,
     Json(body): Json<PatchTorrentRequest>,
 ) -> Result<Json<TorrentDetailDto>, ApiError> {
-    let admin = require_admin(&state, &headers, true).await?;
+    let admin = require_admin(&state, &headers, true, connect_info).await?;
 
     if let Some(cat_id) = body.category_id {
         if taxonomy::by_id(cat_id).is_none() {
@@ -924,10 +950,11 @@ pub async fn get_dht_status(
 /// `PUT /api/v1/dht/settings`
 pub async fn put_dht_settings(
     State(state): State<AppState>,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
     headers: HeaderMap,
     Json(body): Json<UpdateDhtSettingsRequest>,
 ) -> Result<Json<DhtStatusResponse>, ApiError> {
-    require_admin(&state, &headers, true).await?;
+    require_admin(&state, &headers, true, connect_info).await?;
 
     let record = DhtSettingsRecord {
         enabled: body.enabled,
@@ -1171,6 +1198,16 @@ fn parse_limit_param(raw: Option<&str>) -> Result<usize, ApiError> {
         .transpose()?
         .unwrap_or(DEFAULT_TORRENTS_LIMIT)
         .clamp(1, MAX_TORRENTS_LIMIT))
+}
+
+fn compute_bounded_offset(page: usize, limit: usize) -> Result<usize, ApiError> {
+    let offset = page.saturating_sub(1).saturating_mul(limit);
+    if offset > MAX_TORRENTS_OFFSET {
+        return Err(ApiError::bad_request(format!(
+            "page offset exceeds maximum of {MAX_TORRENTS_OFFSET}"
+        )));
+    }
+    Ok(offset)
 }
 
 fn parse_csv_u32(raw: Option<&str>) -> Result<Vec<u32>, ApiError> {

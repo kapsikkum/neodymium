@@ -86,7 +86,7 @@ pub enum BencodeError {
     InvalidSyntax(&'static str),
     #[error("bencode nesting depth exceeded limit of {MAX_DEPTH}")]
     MaxDepthExceeded,
-    #[error("bencode item count exceeded limit of {MAX_ITEMS}")]
+    #[error("bencode item count exceeded limit")]
     MaxItemsExceeded,
     #[error("bencode byte length exceeded limit of {MAX_BYTES}")]
     MaxBytesExceeded,
@@ -106,15 +106,17 @@ struct Decoder<'a> {
     input: &'a [u8],
     pos: usize,
     items: usize,
+    max_items: usize,
     lenient: bool,
 }
 
 impl<'a> Decoder<'a> {
-    fn new(input: &'a [u8], lenient: bool) -> Self {
+    fn new(input: &'a [u8], lenient: bool, max_items: usize) -> Self {
         Self {
             input,
             pos: 0,
             items: 0,
+            max_items,
             lenient,
         }
     }
@@ -125,7 +127,7 @@ impl<'a> Decoder<'a> {
 
     fn bump_item(&mut self) -> Result<(), BencodeError> {
         self.items = self.items.saturating_add(1);
-        if self.items > MAX_ITEMS {
+        if self.items > self.max_items {
             return Err(BencodeError::MaxItemsExceeded);
         }
         Ok(())
@@ -291,7 +293,7 @@ pub fn decode_prefix(input: &[u8]) -> Result<(BValue, &[u8]), BencodeError> {
     if input.len() > MAX_BYTES {
         return Err(BencodeError::MaxBytesExceeded);
     }
-    let mut decoder = Decoder::new(input, false);
+    let mut decoder = Decoder::new(input, false, MAX_ITEMS);
     let value = decoder.decode_value(0)?;
     Ok((value, &input[decoder.pos..]))
 }
@@ -299,17 +301,33 @@ pub fn decode_prefix(input: &[u8]) -> Result<(BValue, &[u8]), BencodeError> {
 /// Decode a single bencode value enforcing all safety bounds while tolerating unsorted/duplicate
 /// dict keys (last value wins) and ignoring trailing bytes.
 pub fn decode_lenient(input: &[u8]) -> Result<BValue, BencodeError> {
-    let (value, _) = decode_prefix_lenient(input)?;
+    decode_lenient_with_max_items(input, MAX_ITEMS)
+}
+
+/// Decode a single bencode value leniently with an explicit item-count limit while still
+/// enforcing `MAX_BYTES` and `MAX_DEPTH`.
+pub fn decode_lenient_with_max_items(
+    input: &[u8],
+    max_items: usize,
+) -> Result<BValue, BencodeError> {
+    let (value, _) = decode_prefix_lenient_with_max_items(input, max_items)?;
     Ok(value)
 }
 
 /// Decode a single bencode value from the front of `input` enforcing all safety bounds while
 /// tolerating unsorted/duplicate dict keys (last value wins), returning any remaining bytes.
 pub fn decode_prefix_lenient(input: &[u8]) -> Result<(BValue, &[u8]), BencodeError> {
+    decode_prefix_lenient_with_max_items(input, MAX_ITEMS)
+}
+
+fn decode_prefix_lenient_with_max_items(
+    input: &[u8],
+    max_items: usize,
+) -> Result<(BValue, &[u8]), BencodeError> {
     if input.len() > MAX_BYTES {
         return Err(BencodeError::MaxBytesExceeded);
     }
-    let mut decoder = Decoder::new(input, true);
+    let mut decoder = Decoder::new(input, true, max_items);
     let value = decoder.decode_value(0)?;
     Ok((value, &input[decoder.pos..]))
 }

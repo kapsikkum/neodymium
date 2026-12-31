@@ -414,7 +414,7 @@ async fn engine_parses_btdig_html_fixture() {
     assert_eq!(first.magnet_hash, "a".repeat(40));
     assert_eq!(
         first.magnet_url,
-        "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=debian-12-bookworm-collection&tr=udp://tracker.openbittorrent.com:80"
+        "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=debian-12-bookworm-collection&tr=udp%3A%2F%2Ftracker.openbittorrent.com%3A80"
     );
     assert_eq!(
         first.size_in_bytes,
@@ -561,14 +561,14 @@ async fn engine_html_detail_follow_skips_indexed_urls_and_dry_run_does_not_write
         .await;
     Mock::given(method("GET"))
         .and(path("/ab/existing"))
-        .respond_with(ResponseTemplate::new(200).set_body_string("should never be fetched"))
-        .expect(0)
+        .respond_with(ResponseTemplate::new(200).set_body_string(detail_html))
+        .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path("/ab/new-book"))
         .respond_with(ResponseTemplate::new(200).set_body_string(detail_html))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
 
@@ -578,19 +578,29 @@ async fn engine_html_detail_follow_skips_indexed_urls_and_dry_run_does_not_write
         .replace("delay_ms: 300", "delay_ms: 0");
     let def = SiteDefinition::from_yaml(&yaml).expect("abb valid");
 
+    // execute_site skips already-indexed canonical URLs.
+    let pacer = SitePacer::new();
+    let exec_out = execute_site(&def, 2, "dune", &http, &pacer, &store)
+        .await
+        .expect("exec ok");
+    assert_eq!(exec_out.raw_count, 2);
+    assert_eq!(exec_out.torrents.len(), 1);
+    assert_eq!(exec_out.torrents[0].name, "Dune Audiobook");
+
+    // dry_run_test disables skip_existing so detail pages of indexed items are still tested.
     let out = dry_run_test(&def, "dune", &http, &store)
         .await
         .expect("dry run ok");
     assert_eq!(out.raw_count, 2);
-    assert_eq!(out.torrents.len(), 1);
-    assert_eq!(out.torrents[0].name, "Dune Audiobook");
+    assert_eq!(out.torrents.len(), 2);
+    assert_eq!(out.torrents[1].name, "Dune Audiobook");
     assert_eq!(
-        out.torrents[0].magnet_hash,
+        out.torrents[1].magnet_hash,
         "1111111111111111111111111111111111111111"
     );
-    assert_eq!(out.torrents[0].category_id, 3030);
+    assert_eq!(out.torrents[1].category_id, 3030);
     assert_eq!(
-        out.torrents[0].description.as_deref(),
+        out.torrents[1].description.as_deref(),
         Some("Full unabridged recording.")
     );
 
@@ -684,4 +694,279 @@ fn registry_syncs_builtins_preserves_edits_and_hot_reloads_disk() {
         .delete_definition("custom_json")
         .expect("delete custom"));
     assert!(reg2.get_definition("custom_json").is_none());
+}
+
+#[test]
+fn schema_caps_and_flaresolverr_validation_reject_excessive_or_socks_values() {
+    let mut def = SiteDefinition::from_yaml(&load_embedded("thepiratebay.yaml")).expect("tpb");
+
+    def.pacing.min_interval_ms = 60_001;
+    assert!(def.validate().is_err());
+    def.pacing.min_interval_ms = 1_000;
+
+    def.pacing.timeout_secs = 121;
+    assert!(def.validate().is_err());
+    def.pacing.timeout_secs = 0;
+    assert!(def.validate().is_err());
+    def.pacing.timeout_secs = 15;
+
+    def.pacing.max_concurrency = 17;
+    assert!(def.validate().is_err());
+    def.pacing.max_concurrency = 2;
+
+    def.network.flaresolverr = Some(crate::sites::FlareSolverrConfig {
+        enabled: true,
+        url: Some("socks5://127.0.0.1:1080".to_string()),
+        max_timeout_ms: 15_000,
+    });
+    assert!(def.validate().is_err());
+
+    def.network.flaresolverr = Some(crate::sites::FlareSolverrConfig {
+        enabled: true,
+        url: Some("http://127.0.0.1:8191/v1".to_string()),
+        max_timeout_ms: 500,
+    });
+    assert!(def.validate().is_err());
+
+    def.network.flaresolverr = Some(crate::sites::FlareSolverrConfig {
+        enabled: true,
+        url: Some("http://127.0.0.1:8191/v1".to_string()),
+        max_timeout_ms: 120_001,
+    });
+    assert!(def.validate().is_err());
+
+    let mut abb = SiteDefinition::from_yaml(&load_embedded("audiobookbay.yaml")).expect("abb");
+    let detail = abb.response.detail.as_mut().expect("abb has detail");
+    detail.delay_ms = 30_001;
+    assert!(abb.validate().is_err());
+    let detail = abb.response.detail.as_mut().expect("abb has detail");
+    detail.delay_ms = 300;
+    detail.max_fetches = 101;
+    assert!(abb.validate().is_err());
+}
+
+#[tokio::test]
+async fn engine_rejects_deep_xml_drops_unsafe_canonical_urls_and_parses_compact_relative_dates() {
+    let (store, _dir) = Store::open_temp().expect("temp store");
+    let server = MockServer::start().await;
+    let http = SiteHttpClient::new_allow_private();
+    let pacer = SitePacer::new();
+
+    // Deeply nested XML beyond MAX_XML_DEPTH (64) must fail cleanly without stack overflow.
+    let deep_xml = format!("{}<item/>{}", "<a>".repeat(80), "</a>".repeat(80));
+    Mock::given(method("GET"))
+        .and(path("/deep"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(deep_xml))
+        .mount(&server)
+        .await;
+    let rss_yaml = format!(
+        r#"slug: deep_rss
+name: Deep RSS
+base_url: {base}
+pacing:
+  max_concurrency: 1
+  min_interval_ms: 0
+  timeout_secs: 5
+request:
+  method: GET
+  url: "{{{{base_url}}}}/deep"
+response:
+  format: rss
+  item_selector: item
+fields:
+  name:
+    selector: title
+  magnet_hash:
+    selector: infoHash
+categories:
+  fallback: 8000
+  map: {{}}
+"#,
+        base = server.uri()
+    );
+    let rss_def = SiteDefinition::from_yaml(&rss_yaml).expect("valid rss yaml");
+    let err = execute_site(&rss_def, 4, "x", &http, &pacer, &store)
+        .await
+        .expect_err("deep xml must fail");
+    assert!(err.to_string().contains("depth"));
+
+    // Unsafe canonical_url schemes are dropped; compact relative dates parse cleanly.
+    let json_body = json!([
+        {
+            "name": "Safe Item",
+            "info_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "url": "javascript:alert(1)",
+            "age": "2h 30m"
+        }
+    ]);
+    Mock::given(method("GET"))
+        .and(path("/compact"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json_body))
+        .mount(&server)
+        .await;
+    let yaml = format!(
+        r#"slug: compact_test
+name: Compact Test
+base_url: {base}
+pacing:
+  max_concurrency: 1
+  min_interval_ms: 0
+  timeout_secs: 5
+request:
+  method: GET
+  url: "{{{{base_url}}}}/compact"
+response:
+  format: json
+fields:
+  name:
+    selector: name
+  magnet_hash:
+    selector: info_hash
+  canonical_url:
+    selector: url
+  published_at:
+    selector: age
+    transforms:
+      - parse_date: relative
+categories:
+  fallback: 8000
+  map: {{}}
+"#,
+        base = server.uri()
+    );
+    let def = SiteDefinition::from_yaml(&yaml).expect("valid yaml");
+    let before = chrono::Utc::now().timestamp();
+    let out = execute_site(&def, 5, "x", &http, &pacer, &store)
+        .await
+        .expect("exec ok");
+    let after = chrono::Utc::now().timestamp();
+    assert_eq!(out.torrents.len(), 1);
+    assert_eq!(out.torrents[0].canonical_url, None);
+    let expected = 2 * 3600 + 30 * 60;
+    assert!(out.torrents[0].published_at >= before - expected);
+    assert!(out.torrents[0].published_at <= after - expected);
+}
+
+#[tokio::test]
+async fn flaresolverr_rejects_post_and_metadata_endpoints() {
+    let (store, _dir) = Store::open_temp().expect("temp store");
+    let settings = NetworkSettings::load(&store).expect("settings");
+    let http = SiteHttpClient::new_allow_private();
+
+    let net_ok = crate::sites::NetworkConfig {
+        proxy: None,
+        flaresolverr: Some(crate::sites::FlareSolverrConfig {
+            enabled: true,
+            url: Some("http://127.0.0.1:8191/v1".to_string()),
+            max_timeout_ms: 10_000,
+        }),
+    };
+    let err = http
+        .fetch_text(
+            "https://example.com/",
+            "POST",
+            &Default::default(),
+            5,
+            &net_ok,
+            &settings,
+        )
+        .await
+        .expect_err("POST must be rejected for flaresolverr");
+    assert!(err.to_string().contains("GET"));
+
+    let net_meta = crate::sites::NetworkConfig {
+        proxy: None,
+        flaresolverr: Some(crate::sites::FlareSolverrConfig {
+            enabled: true,
+            url: Some("http://169.254.169.254/v1".to_string()),
+            max_timeout_ms: 10_000,
+        }),
+    };
+    assert!(http
+        .fetch_text(
+            "https://example.com/",
+            "GET",
+            &Default::default(),
+            5,
+            &net_meta,
+            &settings
+        )
+        .await
+        .is_err());
+}
+
+#[test]
+fn registry_save_definition_is_atomic_on_disk_write_failure() {
+    let (store, _db_dir) = Store::open_temp().expect("temp store");
+    let tmp = TempDir::new().expect("temp dir");
+    let blocking_file = tmp.path().join("not-a-dir");
+    std::fs::write(&blocking_file, "blocker").expect("write blocker");
+
+    let reg = SiteRegistry::open(store.clone(), blocking_file).expect("open");
+    let custom_yaml = load_embedded("thepiratebay.yaml")
+        .replace("slug: thepiratebay", "slug: atomic_fail")
+        .replace("name: The Pirate Bay", "name: Atomic Fail");
+    assert!(reg.save_definition(&custom_yaml, Some(true)).is_err());
+    assert!(reg.get_definition("atomic_fail").is_none());
+    assert!(store.get_source_by_slug("atomic_fail").unwrap().is_none());
+}
+
+#[test]
+fn schema_validation_rejects_raw_query_placeholder_and_host_override() {
+    let base = load_embedded("thepiratebay.yaml");
+
+    let raw_query = base.replace("{{query_encoded}}", "{{query}}");
+    assert!(SiteDefinition::from_yaml(&raw_query).is_err());
+
+    let spaced_raw_query = base.replace("{{query_encoded}}", "{{ query }}");
+    assert!(SiteDefinition::from_yaml(&spaced_raw_query).is_err());
+
+    let host_override = base.replace(
+        "{{base_url}}/q.php?q={{query_encoded}}",
+        "https://{{query_encoded}}.apibay.org/q.php",
+    );
+    assert!(SiteDefinition::from_yaml(&host_override).is_err());
+}
+
+#[tokio::test]
+async fn proxy_host_resolver_allows_configured_proxy_hostname_and_blocks_others() {
+    let proxy_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/proxied"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("via-proxy"))
+        .expect(1)
+        .mount(&proxy_server)
+        .await;
+
+    let proxy_port = proxy_server.address().port();
+    let net = crate::sites::NetworkConfig {
+        proxy: Some(format!("http://localhost:{proxy_port}")),
+        flaresolverr: None,
+    };
+    let settings = NetworkSettings::default();
+    let strict_http = SiteHttpClient::new();
+
+    let body = strict_http
+        .fetch_text(
+            "http://example.com/proxied",
+            "GET",
+            &Default::default(),
+            5,
+            &net,
+            &settings,
+        )
+        .await
+        .expect("configured proxy hostname localhost should resolve in strict mode");
+    assert_eq!(body, "via-proxy");
+
+    // Target URL SSRF checks remain enforced even when a proxy is configured.
+    for blocked in ["http://api.localhost/blocked", "http://127.0.0.1/blocked"] {
+        assert!(
+            strict_http
+                .fetch_text(blocked, "GET", &Default::default(), 5, &net, &settings)
+                .await
+                .is_err(),
+            "expected {blocked} to remain blocked"
+        );
+    }
 }

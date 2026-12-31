@@ -146,14 +146,23 @@
 
   async function handleLogout() {
     try {
-      await apiFetch<{ ok: boolean }>('/api/v1/auth/logout', { method: 'POST' });
+      await apiFetch<{ ok: boolean }>('/api/v1/auth/logout', {
+        method: 'POST',
+        skipAuthRedirect: true,
+      });
     } catch {
       // Proceed to clear client state.
     }
-    clearSession('Signed out.');
+    const isPublic = authState.publicUi;
+    clearSession(isPublic ? undefined : 'Signed out.');
     cancelMetaRefresh();
-    meta = null;
-    navigate(authState.publicUi ? '/' : '/login', { replace: true });
+    if (isPublic) {
+      navigate('/', { replace: true });
+      await loadMetaAndDht();
+    } else {
+      meta = null;
+      navigate('/login', { replace: true });
+    }
     pushToast('Signed out', 'info');
   }
 

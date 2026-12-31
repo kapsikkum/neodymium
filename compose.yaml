@@ -4,7 +4,9 @@ services:
     container_name: neodymium
     restart: unless-stopped
     ports:
-      - "4000:4000"
+      # Bind to localhost by default so first-boot /setup is not exposed on the LAN/internet.
+      # Change to "4000:4000" once NEODYMIUM_ADMIN_USER/NEODYMIUM_ADMIN_PASSWORD or a reverse proxy is configured.
+      - "127.0.0.1:4000:4000"
       # Optional: expose UDP port if enabling the background DHT crawler
       # - "6881:6881/udp"
     environment:

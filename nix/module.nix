@@ -3,6 +3,10 @@
 let
   cfg = config.services.neodymium;
   inherit (lib) mkEnableOption mkOption mkIf types;
+  formattedBindAddress =
+    if lib.hasInfix ":" cfg.bindAddress && !lib.hasPrefix "[" cfg.bindAddress
+    then "[${cfg.bindAddress}]"
+    else cfg.bindAddress;
 in
 {
   options.services.neodymium = {
@@ -35,8 +39,8 @@ in
 
     bindAddress = mkOption {
       type = types.str;
-      default = "0.0.0.0";
-      description = "IP address the HTTP server listens on.";
+      default = "127.0.0.1";
+      description = "IP address the HTTP server listens on. Defaults to 127.0.0.1 so first-boot /setup is not exposed; set to \"0.0.0.0\" or place behind a reverse proxy after setup/env bootstrap.";
     };
 
     port = mkOption {
@@ -102,7 +106,7 @@ in
       wants = [ "network-online.target" ];
       environment = {
         NEODYMIUM_DATA_DIR = cfg.dataDir;
-        BIND_ADDR = "${cfg.bindAddress}:${toString cfg.port}";
+        BIND_ADDR = "${formattedBindAddress}:${toString cfg.port}";
         DHT_BIND_IP = cfg.dhtBindAddress;
         DHT_PORT = toString cfg.dhtPort;
       } // cfg.environment;

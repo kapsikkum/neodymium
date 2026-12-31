@@ -5,6 +5,9 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -96,13 +99,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Lowercase repository owner
+        id: owner
+        run: echo "lc=${OWNER,,}" >> "$GITHUB_OUTPUT"
+        env:
+          OWNER: ${{ github.repository_owner }}
+
       - name: Build image (push :edge on main)
         uses: docker/build-push-action@v6
         with:
           context: .
           push: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') }}
           tags: |
-            ghcr.io/${{ github.repository_owner }}/neodymium:edge
-            ghcr.io/${{ github.repository_owner }}/neodymium:sha-${{ github.sha }}
+            ghcr.io/${{ steps.owner.outputs.lc }}/neodymium:edge
+            ghcr.io/${{ steps.owner.outputs.lc }}/neodymium:sha-${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

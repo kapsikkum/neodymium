@@ -39,10 +39,10 @@ esac
 [[ -f "$common_dir/neodymium.env" ]] || { echo "missing environment template" >&2; exit 1; }
 [[ -f "$repo_root/LICENSE" ]] || { echo "missing LICENSE" >&2; exit 1; }
 
-# Debian upstream versions cannot contain '-'; RPM/Arch versions cannot either.
+# Debian/RPM use '~' for prereleases so 0.1.0~rc1 < 0.1.0; Arch strips '-' (0.1.0rc1 < 0.1.0).
 deb_version="${raw_version//-/\~}"
-rpm_version="${raw_version//-/.}"
-arch_pkgver="${raw_version//-/.}"
+rpm_version="${raw_version//-/\~}"
+arch_pkgver="${raw_version//-/}"
 
 mkdir -p "$out_dir"
 out_dir="$(realpath "$out_dir")"
@@ -61,7 +61,7 @@ build_deb() {
 
   install -Dm0755 "$binary" "$root/usr/bin/neodymium"
   install -Dm0644 "$common_dir/neodymium.service" "$root/lib/systemd/system/neodymium.service"
-  install -Dm0644 "$common_dir/neodymium.env" "$root/etc/neodymium/neodymium.env"
+  install -Dm0600 "$common_dir/neodymium.env" "$root/etc/neodymium/neodymium.env"
   install -Dm0644 "$repo_root/LICENSE" "$root/usr/share/doc/neodymium/LICENSE"
 
   installed_size="$(du -sk "$root" | cut -f1)"
@@ -118,7 +118,7 @@ build_rpm() {
   mkdir -p "$top"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
   install -m 0755 "$binary" "$top/SOURCES/neodymium"
   install -m 0644 "$common_dir/neodymium.service" "$top/SOURCES/neodymium.service"
-  install -m 0644 "$common_dir/neodymium.env" "$top/SOURCES/neodymium.env"
+  install -m 0600 "$common_dir/neodymium.env" "$top/SOURCES/neodymium.env"
   install -m 0644 "$repo_root/LICENSE" "$top/SOURCES/LICENSE"
 
   cat > "$spec" <<EOF
@@ -146,13 +146,13 @@ meta-search indexer, and Torznab server with an embedded web UI.
 %install
 install -Dm0755 %{SOURCE0} %{buildroot}/usr/bin/neodymium
 install -Dm0644 %{SOURCE1} %{buildroot}/usr/lib/systemd/system/neodymium.service
-install -Dm0644 %{SOURCE2} %{buildroot}/etc/neodymium/neodymium.env
+install -Dm0600 %{SOURCE2} %{buildroot}/etc/neodymium/neodymium.env
 install -Dm0644 %{SOURCE3} %{buildroot}/usr/share/licenses/neodymium/LICENSE
 
 %files
 /usr/bin/neodymium
 /usr/lib/systemd/system/neodymium.service
-%config(noreplace) /etc/neodymium/neodymium.env
+%attr(0600,root,root) %config(noreplace) /etc/neodymium/neodymium.env
 /usr/share/licenses/neodymium/LICENSE
 
 %post
@@ -186,7 +186,7 @@ build_arch() {
 
   install -Dm0755 "$binary" "$root/usr/bin/neodymium"
   install -Dm0644 "$common_dir/neodymium.service" "$root/usr/lib/systemd/system/neodymium.service"
-  install -Dm0644 "$common_dir/neodymium.env" "$root/etc/neodymium/neodymium.env"
+  install -Dm0600 "$common_dir/neodymium.env" "$root/etc/neodymium/neodymium.env"
   install -Dm0644 "$repo_root/LICENSE" "$root/usr/share/licenses/neodymium/LICENSE"
 
   size="$(du -sb "$root/usr" "$root/etc" | awk '{sum += $1} END {print sum}')"

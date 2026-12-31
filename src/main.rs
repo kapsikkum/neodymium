@@ -32,6 +32,7 @@ enum CliCommand {
         path: PathBuf,
     },
     Reindex,
+    Healthcheck,
     Help,
     Version,
 }
@@ -58,6 +59,7 @@ fn main() -> anyhow::Result<()> {
         CliCommand::Backup { out, config_only } => run_backup(out, config_only),
         CliCommand::Restore { path } => run_restore(path),
         CliCommand::Reindex => run_reindex(),
+        CliCommand::Healthcheck => run_healthcheck(),
         CliCommand::Serve => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -91,6 +93,12 @@ where
                 bail!("unexpected argument to `reindex`: {extra}");
             }
             Ok(CliCommand::Reindex)
+        }
+        "healthcheck" => {
+            if let Some(extra) = iter.next() {
+                bail!("unexpected argument to `healthcheck`: {extra}");
+            }
+            Ok(CliCommand::Healthcheck)
         }
         "-h" | "--help" | "help" => Ok(CliCommand::Help),
         "-V" | "--version" => Ok(CliCommand::Version),
@@ -162,6 +170,7 @@ COMMANDS:
     backup [--out <path>] [--config-only]  Export compressed .ndbak.gz backup
     restore <path>                         Restore .ndbak.gz backup and rebuild Tantivy index
     reindex                                Rebuild Tantivy search index from Fjall database
+    healthcheck                            Probe local HTTP /healthz endpoint
     help, -h, --help                       Print this help message
     -V, --version                          Print version information"
     );
@@ -250,6 +259,46 @@ fn run_reindex() -> anyhow::Result<()> {
     let count = torrents::rebuild_tantivy_index(&store).context("rebuild Tantivy index")?;
     println!("Reindexed {count} torrents");
     Ok(())
+}
+
+fn run_healthcheck() -> anyhow::Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
+
+    let cfg = Config::from_env().context("load configuration")?;
+    let ip = match cfg.bind_addr.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    let addr = SocketAddr::new(ip, cfg.bind_addr.port());
+    let timeout = Duration::from_secs(3);
+
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+        .with_context(|| format!("connect to healthcheck endpoint {addr}"))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .context("set healthcheck read timeout")?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .context("set healthcheck write timeout")?;
+
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .context("send healthcheck request")?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .context("read healthcheck response status line")?;
+
+    let trimmed = status_line.trim_end();
+    if trimmed.starts_with("HTTP/1.1 200") || trimmed.starts_with("HTTP/1.0 200") {
+        Ok(())
+    } else {
+        bail!("healthcheck failed at {addr}: unexpected status {trimmed:?}");
+    }
 }
 
 async fn run_serve() -> anyhow::Result<()> {

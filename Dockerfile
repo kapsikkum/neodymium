@@ -29,4 +29,5 @@ USER neodymium
 VOLUME ["/data"]
 ENV NEODYMIUM_DATA_DIR=/data PORT=4000
 EXPOSE 4000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/usr/local/bin/neodymium", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/neodymium"]

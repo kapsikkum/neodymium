@@ -10,6 +10,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::db::Store;
+use crate::net_safety;
 use crate::sites::http::{NetworkSettings, SiteHttpClient};
 use crate::sites::magnet;
 use crate::sites::pacer::SitePacer;
@@ -18,6 +19,8 @@ use crate::sites::schema::{
     Transform,
 };
 use crate::torrents::{self, NewTorrent};
+
+const MAX_XML_DEPTH: usize = 64;
 
 /// Output returned by executing a declarative site definition against a query.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +105,18 @@ pub async fn execute_site(
     pacer: &SitePacer,
     store: &Store,
 ) -> Result<SiteSearchOutput, SiteError> {
+    execute_site_inner(def, source_id, query, http, pacer, store, true).await
+}
+
+async fn execute_site_inner(
+    def: &SiteDefinition,
+    source_id: u64,
+    query: &str,
+    http: &SiteHttpClient,
+    pacer: &SitePacer,
+    store: &Store,
+    skip_existing: bool,
+) -> Result<SiteSearchOutput, SiteError> {
     let started = Instant::now();
     let regexes = CompiledRegexes::from_definition(def)?;
     let settings = store.blocking(|s| NetworkSettings::load(&s)).await?;
@@ -134,6 +149,7 @@ pub async fn execute_site(
                 pacer,
                 store,
                 &settings,
+                skip_existing,
                 &mut warnings,
             )
             .await?
@@ -168,7 +184,7 @@ pub async fn dry_run_test_paced(
     store: &Store,
 ) -> Result<SiteSearchOutput, SiteError> {
     def.validate()?;
-    execute_site(def, 0, query, http, pacer, store).await
+    execute_site_inner(def, 0, query, http, pacer, store, false).await
 }
 
 fn parse_json(
@@ -290,6 +306,15 @@ struct XmlNode {
     children: Vec<XmlNode>,
 }
 
+impl Drop for XmlNode {
+    fn drop(&mut self) {
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
+        }
+    }
+}
+
 impl XmlNode {
     fn tag_matches(&self, pattern: &str) -> bool {
         let pat = pattern.trim();
@@ -321,23 +346,27 @@ impl XmlNode {
     }
 
     fn collect_text(&self) -> String {
-        if self.children.is_empty() {
-            return self.text.clone();
-        }
-        let mut out = self.text.clone();
-        for child in &self.children {
-            out.push_str(&child.collect_text());
+        let mut out = String::new();
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            out.push_str(&node.text);
+            for child in node.children.iter().rev() {
+                stack.push(child);
+            }
         }
         out
     }
 
     fn find_descendants<'a>(&'a self, tags: &[&str], out: &mut Vec<&'a XmlNode>) {
-        if tags.iter().any(|t| self.tag_matches(t)) {
-            out.push(self);
-            return;
-        }
-        for child in &self.children {
-            child.find_descendants(tags, out);
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            if tags.iter().any(|t| node.tag_matches(t)) {
+                out.push(node);
+                continue;
+            }
+            for child in node.children.iter().rev() {
+                stack.push(child);
+            }
         }
     }
 
@@ -364,12 +393,19 @@ fn parse_xml_tree(xml: &str) -> Result<XmlNode, SiteError> {
 
     let mut stack = vec![XmlNode {
         tag: "__root__".to_string(),
-        ..XmlNode::default()
+        attrs: Vec::new(),
+        text: String::new(),
+        children: Vec::new(),
     }];
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                if stack.len() > MAX_XML_DEPTH {
+                    return Err(SiteError::Parse(format!(
+                        "xml nesting exceeds max depth ({MAX_XML_DEPTH})"
+                    )));
+                }
                 let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 let mut attrs = Vec::new();
                 for attr_res in e.attributes() {
@@ -390,6 +426,11 @@ fn parse_xml_tree(xml: &str) -> Result<XmlNode, SiteError> {
                 });
             }
             Ok(Event::Empty(e)) => {
+                if stack.len() > MAX_XML_DEPTH {
+                    return Err(SiteError::Parse(format!(
+                        "xml nesting exceeds max depth ({MAX_XML_DEPTH})"
+                    )));
+                }
                 let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 let mut attrs = Vec::new();
                 for attr_res in e.attributes() {
@@ -524,6 +565,7 @@ async fn parse_html(
     pacer: &SitePacer,
     store: &Store,
     settings: &NetworkSettings,
+    skip_existing: bool,
     warnings: &mut Vec<String>,
 ) -> Result<(usize, Vec<NewTorrent>), SiteError> {
     struct PendingHtmlItem {
@@ -601,7 +643,7 @@ async fn parse_html(
         urls
     };
 
-    let existing = if candidate_urls.is_empty() {
+    let existing = if !skip_existing || candidate_urls.is_empty() {
         HashSet::new()
     } else {
         let urls_clone = candidate_urls.clone();
@@ -654,8 +696,9 @@ async fn parse_html(
             Ok(html) => html,
             Err(err) => {
                 warnings.push(format!(
-                    "{}: detail fetch failed for {detail_url}: {err}",
-                    def.slug
+                    "{}: detail fetch failed for {}: {err}",
+                    def.slug,
+                    net_safety::redact_url_for_log(&detail_url)
                 ));
                 continue;
             }
@@ -717,7 +760,7 @@ fn extract_detail_url(el: ElementRef<'_>, raw_selector: &str, base_url: &str) ->
     if trimmed.is_empty() {
         return None;
     }
-    Some(join_url(base_url, trimmed))
+    join_url(base_url, trimmed)
 }
 
 fn extract_html_element_rule(el: ElementRef<'_>, rule: &FieldRule) -> Option<String> {
@@ -866,7 +909,7 @@ fn apply_single_transform(
             if trimmed.is_empty() {
                 None
             } else {
-                Some(join_url(base_url, trimmed))
+                join_url(base_url, trimmed)
             }
         }
         Transform::ParseSize => parse_size_bytes(&value).map(|b| b.to_string()),
@@ -877,17 +920,31 @@ fn apply_single_transform(
     }
 }
 
-fn join_url(base_url: &str, candidate: &str) -> String {
+fn sanitize_http_url(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    match parsed.scheme() {
+        "http" | "https" if parsed.host().is_some() => Some(parsed.to_string()),
+        _ => None,
+    }
+}
+
+fn join_url(base_url: &str, candidate: &str) -> Option<String> {
     let trimmed = candidate.trim();
     if let Ok(parsed) = Url::parse(trimmed) {
-        return parsed.to_string();
+        return match parsed.scheme() {
+            "http" | "https" if parsed.host().is_some() => Some(parsed.to_string()),
+            _ => None,
+        };
     }
     if let Ok(base) = Url::parse(base_url) {
         if let Ok(joined) = base.join(trimmed) {
-            return joined.to_string();
+            return match joined.scheme() {
+                "http" | "https" if joined.host().is_some() => Some(joined.to_string()),
+                _ => None,
+            };
         }
     }
-    trimmed.to_string()
+    None
 }
 
 fn parse_size_bytes(input: &str) -> Option<u64> {
@@ -996,21 +1053,48 @@ fn parse_relative_date(input: &str) -> Option<i64> {
         return Some(now.saturating_sub(86_400));
     }
 
-    let mut parts = lower.split_whitespace();
-    let amount = parts.next()?.parse::<i64>().ok()?;
-    let unit = parts.next()?;
-    let secs_per_unit = match unit.trim_end_matches(',') {
-        "s" | "sec" | "secs" | "second" | "seconds" => 1_i64,
-        "m" | "min" | "mins" | "minute" | "minutes" => 60,
-        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
-        "d" | "day" | "days" => 86_400,
-        "w" | "wk" | "wks" | "week" | "weeks" => 604_800,
-        "mo" | "mon" | "month" | "months" => 2_592_000,
-        "y" | "yr" | "yrs" | "year" | "years" => 31_536_000,
-        _ => return None,
-    };
+    let mut s = lower.as_str();
+    let mut total_secs = 0_i64;
+    let mut matched_any = false;
+    loop {
+        s = s.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if s.is_empty() || s == "ago" || s.starts_with("ago ") {
+            break;
+        }
+        let digit_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len == 0 {
+            if matched_any {
+                break;
+            }
+            return None;
+        }
+        let amount = s[..digit_len].parse::<i64>().ok()?;
+        s = s[digit_len..].trim_start();
+        let unit_len = s.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+        if unit_len == 0 {
+            return None;
+        }
+        let unit = &s[..unit_len];
+        let secs_per_unit = match unit {
+            "s" | "sec" | "secs" | "second" | "seconds" => 1_i64,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
+            "d" | "day" | "days" => 86_400,
+            "w" | "wk" | "wks" | "week" | "weeks" => 604_800,
+            "mo" | "mon" | "month" | "months" => 2_592_000,
+            "y" | "yr" | "yrs" | "year" | "years" => 31_536_000,
+            _ => return None,
+        };
+        total_secs = total_secs.saturating_add(amount.saturating_mul(secs_per_unit));
+        matched_any = true;
+        s = &s[unit_len..];
+    }
 
-    Some(now.saturating_sub(amount.saturating_mul(secs_per_unit)))
+    if matched_any {
+        Some(now.saturating_sub(total_secs))
+    } else {
+        None
+    }
 }
 
 fn finalize_torrent(
@@ -1069,8 +1153,8 @@ fn finalize_torrent(
     let category_id = def.categories.resolve(extracted.category_raw.as_deref());
     let canonical_url = extracted
         .canonical_url
-        .map(|u| u.trim().to_string())
-        .filter(|u| !u.is_empty());
+        .as_deref()
+        .and_then(sanitize_http_url);
     let description = extracted
         .description
         .map(|d| d.trim().to_string())

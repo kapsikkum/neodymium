@@ -70,6 +70,8 @@ impl TestHarness {
             dht_bind_ip: "127.0.0.1".parse().unwrap(),
             admin_user: None,
             admin_password: None,
+            trusted_proxies: Vec::new(),
+            cookie_secure: false,
         };
         std::fs::create_dir_all(&cfg.sites_dir).unwrap();
         std::fs::create_dir_all(&cfg.backup_dir).unwrap();
@@ -1279,6 +1281,42 @@ categories:
     let restore_stats: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(restore_stats["torrents"], 1);
     assert_eq!(restore_stats["reindexed"], 1);
+
+    // Restoring users invalidates pre-restore sessions; old cookie must be rejected.
+    let (status, _, _) = app2
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/admin/reindex")
+                .header(COOKIE, &cookie2)
+                .header("x-csrf-token", &csrf2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Re-authenticate with restored admin credentials, then reindex.
+    let (status, login_hdrs, login_body) = app2
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/login")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "username": "admin",
+                        "password": "correct-horse-password"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie2 = extract_cookie_pair(&login_hdrs).expect("re-login cookie");
+    let login_json: Value = serde_json::from_slice(&login_body).unwrap();
+    let csrf2 = login_json["csrf_token"].as_str().unwrap().to_string();
 
     let (status, _, body) = app2
         .send(

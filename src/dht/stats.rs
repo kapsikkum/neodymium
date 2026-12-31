@@ -56,6 +56,7 @@ pub enum DhtEvent {
 }
 
 struct StatsInner {
+    generation: u64,
     config: EffectiveDhtConfig,
     running: bool,
     packets_sent_total: u64,
@@ -80,6 +81,7 @@ impl StatsInner {
         let mut rate_samples = VecDeque::new();
         rate_samples.push_back((now, 0, 0, 0));
         Self {
+            generation: 0,
             config: EffectiveDhtConfig::default(),
             running: false,
             packets_sent_total: 0,
@@ -224,12 +226,35 @@ impl DhtStats {
 
     pub fn set_config(&self, running: bool, config: EffectiveDhtConfig) {
         if let Ok(mut guard) = self.inner.lock() {
+            guard.generation = guard.generation.wrapping_add(1);
             guard.running = running;
             guard.config = config;
+            guard.active_fetches = 0;
             if !running {
                 guard.fetch_queue_len = 0;
-                guard.active_fetches = 0;
                 guard.sampling_paused_backpressure = false;
+            }
+        }
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.inner.lock().map(|g| g.generation).unwrap_or(0)
+    }
+
+    pub fn inc_active_fetches_for_gen(&self, generation: u64) -> bool {
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.generation == generation {
+                guard.active_fetches = guard.active_fetches.saturating_add(1);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn dec_active_fetches_for_gen(&self, generation: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.generation == generation {
+                guard.active_fetches = guard.active_fetches.saturating_sub(1);
             }
         }
     }
