@@ -1,0 +1,57 @@
+slug: animetosho
+name: AnimeTosho
+base_url: https://animetosho.org
+enabled: true
+pacing:
+  max_concurrency: 1
+  min_interval_ms: 1200
+  timeout_secs: 20
+request:
+  method: GET
+  url: "{{base_url}}/search?q={{query_encoded}}"
+response:
+  format: html
+  item_selector: div.home_list_entry
+fields:
+  name:
+    selector: div.link a
+    transforms:
+      - trim
+  magnet_url:
+    selector: "div.links a[href^='magnet:']@href"
+    transforms:
+      - trim
+  size_in_bytes:
+    selector: div.size
+    transforms:
+      - trim
+      - parse_size
+  seeders:
+    selector: "div.links span[title^='Seeders']@title"
+    transforms:
+      - regex:
+          pattern: "Seeders:\\s*([0-9]+)"
+          group: 1
+      - parse_int
+  leechers:
+    selector: "div.links span[title^='Seeders']@title"
+    transforms:
+      - regex:
+          pattern: "Leechers:\\s*([0-9]+)"
+          group: 1
+      - parse_int
+  published_at:
+    selector: div.date@title
+    transforms:
+      - regex:
+          pattern: "submitted:\\s*(.+)$"
+          group: 1
+      - trim
+      - parse_date: "%d/%m/%Y %H:%M"
+  canonical_url:
+    selector: div.link a@href
+    transforms:
+      - trim
+categories:
+  fallback: 5070
+  map: {}

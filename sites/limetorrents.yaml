@@ -1,0 +1,75 @@
+slug: limetorrents
+name: LimeTorrents
+base_url: https://www.limetorrents.fun
+enabled: true
+pacing:
+  max_concurrency: 2
+  min_interval_ms: 1000
+  timeout_secs: 15
+request:
+  method: GET
+  url: "{{base_url}}/search/all/{{query_encoded}}/"
+response:
+  format: html
+  item_selector: "table.table2 tr[bgcolor]"
+fields:
+  name:
+    selector: "div.tt-name a[href*='-torrent-']"
+    transforms:
+      - trim
+  magnet_hash:
+    selector: div.tt-name a.csprite_dl14@href
+    transforms:
+      - trim
+      - regex:
+          pattern: "torrent/([A-Fa-f0-9]{40})\\.torrent"
+          group: 1
+      - lowercase
+  size_in_bytes:
+    selector: td:nth-child(3)
+    transforms:
+      - trim
+      - parse_size
+  seeders:
+    selector: td.tdseed
+    transforms:
+      - trim
+      - parse_int
+  leechers:
+    selector: td.tdleech
+    transforms:
+      - trim
+      - parse_int
+  published_at:
+    selector: td:nth-child(2)
+    transforms:
+      - regex:
+          pattern: "^(.+?)\\s+-\\s+in\\s"
+          group: 1
+      - trim
+      - parse_date: relative
+  canonical_url:
+    selector: "div.tt-name a[href*='-torrent-']@href"
+    transforms:
+      - trim
+      - url_join
+  category_raw:
+    selector: td:nth-child(2)
+    transforms:
+      - regex:
+          pattern: "-\\s+in\\s+(.+)$"
+          group: 1
+      - trim
+      - lowercase
+categories:
+  fallback: 8000
+  map:
+    games: 4050
+    movies: 2000
+    music: 3000
+    "tv shows": 5000
+    tv: 5000
+    anime: 5070
+    books: 7000
+    software: 4000
+    other: 8000

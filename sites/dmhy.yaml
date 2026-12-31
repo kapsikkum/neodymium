@@ -1,0 +1,76 @@
+slug: dmhy
+name: DMHY
+base_url: https://share.dmhy.org
+enabled: true
+pacing:
+  max_concurrency: 1
+  min_interval_ms: 1200
+  timeout_secs: 20
+request:
+  method: GET
+  url: "{{base_url}}/topics/list?keyword={{query_encoded}}"
+response:
+  format: html
+  item_selector: "#topic_list tbody tr"
+fields:
+  name:
+    selector: "td.title a[href^='/topics/view/']"
+    transforms:
+      - trim
+  magnet_url:
+    selector: a.arrow-magnet@href
+    transforms:
+      - trim
+  size_in_bytes:
+    selector: td:nth-child(5)
+    transforms:
+      - trim
+      - parse_size
+  seeders:
+    selector: td:nth-child(6) span
+    transforms:
+      - trim
+      - parse_int
+  leechers:
+    selector: td:nth-child(7) span
+    transforms:
+      - trim
+      - parse_int
+  published_at:
+    selector: td:nth-child(1)
+    transforms:
+      - regex:
+          pattern: "([0-9]{4}/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2})"
+          group: 1
+      - parse_date: "%Y/%m/%d %H:%M"
+  canonical_url:
+    selector: "td.title a[href^='/topics/view/']@href"
+    transforms:
+      - trim
+      - url_join
+  category_raw:
+    selector: td:nth-child(2)
+    transforms:
+      - trim
+categories:
+  fallback: 5070
+  map:
+    動畫: 5070
+    季度全集: 5070
+    漫畫: 7030
+    港台原版: 7000
+    日文原版: 7000
+    音樂: 3000
+    動漫音樂: 3030
+    同人音樂: 3030
+    流行音樂: 3000
+    日劇: 5000
+    "ＲＡＷ": 5070
+    遊戲: 4050
+    電腦遊戲: 4050
+    電視遊戲: 1000
+    掌機遊戲: 1000
+    網絡遊戲: 4050
+    遊戲周邊: 4050
+    特攝: 5000
+    其他: 8000

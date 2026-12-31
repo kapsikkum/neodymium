@@ -1,0 +1,63 @@
+slug: knaben
+name: Knaben
+base_url: https://knaben.org
+enabled: true
+pacing:
+  max_concurrency: 1
+  min_interval_ms: 1200
+  timeout_secs: 20
+request:
+  method: GET
+  url: "{{base_url}}/search/index.php?q={{query_plus}}"
+response:
+  format: html
+  item_selector: table.table-darker tbody tr
+fields:
+  name:
+    selector: td:nth-child(2) a
+    transforms:
+      - trim
+  magnet_url:
+    selector: "td:nth-child(2) a[href^='magnet:']@href"
+    transforms:
+      - trim
+  size_in_bytes:
+    selector: td:nth-child(3)
+    transforms:
+      - trim
+      - parse_size
+  seeders:
+    selector: td:nth-child(5)
+    transforms:
+      - trim
+      - parse_int
+  leechers:
+    selector: td:nth-child(6)
+    transforms:
+      - trim
+      - parse_int
+  published_at:
+    selector: td:nth-child(4)
+    transforms:
+      - trim
+      - parse_date: "%Y-%m-%d"
+  canonical_url:
+    selector: td:nth-child(7) a@href
+    transforms:
+      - trim
+  category_raw:
+    selector: td:nth-child(1) a
+    transforms:
+      - trim
+categories:
+  fallback: 8000
+  map:
+    Audio: 3000
+    TV: 5000
+    Movies: 2000
+    PC: 4000
+    XXX: 6000
+    Anime: 5070
+    Console: 1000
+    Mobile: 4040
+    Books: 7000

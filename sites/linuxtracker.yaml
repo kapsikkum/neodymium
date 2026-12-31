@@ -1,0 +1,56 @@
+slug: linuxtracker
+name: LinuxTracker
+base_url: https://linuxtracker.org
+enabled: true
+pacing:
+  max_concurrency: 1
+  min_interval_ms: 1000
+  timeout_secs: 15
+request:
+  method: GET
+  url: "{{base_url}}/torrents/?q={{query_encoded}}"
+response:
+  format: html
+  item_selector: table.torrent-table tbody tr
+  detail:
+    url_selector: a.torrent-name@href
+    max_fetches: 10
+    delay_ms: 100
+fields:
+  name:
+    selector: a.torrent-name
+    transforms:
+      - trim
+  magnet_url:
+    from: detail
+    selector: "a[href^='magnet:']@href"
+    transforms:
+      - trim
+  size_in_bytes:
+    selector: td:nth-child(4)
+    transforms:
+      - trim
+      - parse_size
+  seeders:
+    selector: td:nth-child(5) strong
+    transforms:
+      - trim
+      - parse_int
+  leechers:
+    selector: td:nth-child(6) strong
+    transforms:
+      - trim
+      - parse_int
+  published_at:
+    selector: td:nth-child(3)
+    transforms:
+      - trim
+      - parse_date: "%b %d, %Y"
+  canonical_url:
+    selector: a.torrent-name@href
+    transforms:
+      - trim
+      - url_join
+categories:
+  fallback: 4020
+  map: {}

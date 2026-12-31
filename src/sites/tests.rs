@@ -26,14 +26,21 @@ fn load_embedded(name: &str) -> String {
 #[test]
 fn all_embedded_sites_validate_and_map_valid_categories() {
     let expected = [
+        "acgrip.yaml",
+        "animetosho.yaml",
         "audiobookbay.yaml",
         "btdig.yaml",
+        "dmhy.yaml",
         "eztv.yaml",
+        "knaben.yaml",
+        "limetorrents.yaml",
+        "linuxtracker.yaml",
         "nyaa.yaml",
         "oxtorrent.yaml",
         "sukebei.yaml",
         "thepiratebay.yaml",
         "torrentdownloads.yaml",
+        "torrents_csv.yaml",
         "yts.yaml",
     ];
     for file in expected {
@@ -48,7 +55,7 @@ fn all_embedded_sites_validate_and_map_valid_categories() {
             );
         }
     }
-    assert_eq!(EmbeddedSites::iter().count(), 9);
+    assert_eq!(EmbeddedSites::iter().count(), 16);
 }
 
 #[test]
@@ -663,7 +670,7 @@ fn registry_syncs_builtins_preserves_edits_and_hot_reloads_disk() {
     let sites_dir = TempDir::new().expect("sites dir");
 
     let reg = SiteRegistry::open(store.clone(), sites_dir.path().to_path_buf()).expect("open");
-    assert_eq!(reg.list_definitions().len(), 9);
+    assert_eq!(reg.list_definitions().len(), 16);
 
     // Disable & edit a builtin.
     reg.set_enabled("yts", false).expect("disable yts");
@@ -678,12 +685,12 @@ fn registry_syncs_builtins_preserves_edits_and_hot_reloads_disk() {
         .replace("name: The Pirate Bay", "name: Custom JSON");
     std::fs::write(sites_dir.path().join("custom_json.yaml"), &custom_yaml).expect("write");
     let count = reg.reload_from_disk().expect("reload");
-    assert_eq!(count, 10);
+    assert_eq!(count, 17);
     assert!(reg.get_definition("custom_json").is_some());
 
     // Reopen registry: builtin edit & enabled flag must persist.
     let reg2 = SiteRegistry::open(store, sites_dir.path().to_path_buf()).expect("reopen");
-    assert_eq!(reg2.list_definitions().len(), 10);
+    assert_eq!(reg2.list_definitions().len(), 17);
     assert_eq!(reg2.get_definition("yts").expect("yts").name, "YTS Custom");
     assert!(!reg2.get_definition("yts").expect("yts").enabled);
 

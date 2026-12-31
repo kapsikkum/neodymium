@@ -1,0 +1,43 @@
+slug: torrents_csv
+name: Torrents CSV
+base_url: https://torrents-csv.com
+enabled: true
+pacing:
+  max_concurrency: 2
+  min_interval_ms: 1000
+  timeout_secs: 15
+request:
+  method: GET
+  url: "{{base_url}}/service/search?q={{query_encoded}}"
+response:
+  format: json
+  items_path: torrents
+fields:
+  name:
+    selector: name
+    transforms:
+      - trim
+  magnet_hash:
+    selector: infohash
+    transforms:
+      - trim
+      - lowercase
+  size_in_bytes:
+    selector: size_bytes
+    transforms:
+      - parse_int
+  seeders:
+    selector: seeders
+    transforms:
+      - parse_int
+  leechers:
+    selector: leechers
+    transforms:
+      - parse_int
+  published_at:
+    selector: created_unix
+    transforms:
+      - parse_date: unix
+categories:
+  fallback: 8000
+  map: {}

@@ -1,0 +1,50 @@
+slug: acgrip
+name: ACG.RIP
+base_url: https://acg.rip
+enabled: true
+pacing:
+  max_concurrency: 1
+  min_interval_ms: 1200
+  timeout_secs: 20
+request:
+  method: GET
+  url: "{{base_url}}/api/public/posts?term={{query_encoded}}"
+response:
+  format: json
+  items_path: data.items
+fields:
+  name:
+    selector: title
+    transforms:
+      - trim
+  magnet_hash:
+    selector: info_hash
+    transforms:
+      - trim
+      - lowercase
+  size_in_bytes:
+    selector: content_size_bytes
+    transforms:
+      - parse_int
+  published_at:
+    selector: created_at
+    transforms:
+      - trim
+      - parse_date: rfc3339
+  canonical_url:
+    selector: id
+    transforms:
+      - prefix: "https://acg.rip/t/"
+  category_raw:
+    selector: category.name
+    transforms:
+      - trim
+categories:
+  fallback: 5070
+  map:
+    动画: 5070
+    日剧: 5000
+    综艺: 5000
+    音乐: 3000
+    合集: 5070
+    其它: 8000

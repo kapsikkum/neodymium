@@ -52,7 +52,7 @@ Inspired by [Magnetissimo](https://github.com/sergiotapia/magnetissimo), Neodymi
   - Power toggle, Off/Gentle/Normal/Max/Custom presets with remembered selection across disable and re-enable, router threshold gauge, detailed statistics, and a Y2K-style 2-minute bandwidth/packets graph backed by recent crawler samples.
   - Stale-on-view refresh, on-demand swarm/metadata refresh, and a searchable latest-discoveries table.
 - **Dynamic YAML site definitions (`sites/*.yaml`)**:
-  - Ships with **9 built-in providers**: The Pirate Bay, YTS, EZTV, Nyaa.si, Sukebei, TorrentDownloads, AudioBookBay, OxTorrent, and BTDigg.
+  - Ships with **16 built-in providers**: The Pirate Bay, YTS, EZTV, Nyaa.si, Sukebei, TorrentDownloads, AudioBookBay, OxTorrent, BTDigg, AnimeTosho, ACG.RIP, DMHY, Knaben, LimeTorrents, LinuxTracker, and Torrents CSV.
   - Supports `json`, `rss`, and `html` responses, including paced/capped detail-page follow and HTML highlight-safe text extraction.
   - Add, edit, hot-reload, enable/disable, and dry-run test definitions from the Admin UI without recompiling.
   - Per-site pacing, optional proxy/FlareSolverr routing, zero retries, SSRF IP filtering, and on-demand-only remote search.

@@ -144,6 +144,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: 'neodymium-*'
           path: dist
           merge-multiple: true
 
