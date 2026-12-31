@@ -189,6 +189,8 @@ pub struct TorrentSummaryDto {
     pub last_scraped_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub risk: Option<torrents::RiskAssessment>,
 }
 
 #[derive(Serialize)]
@@ -216,6 +218,8 @@ pub struct TorrentDetailDto {
     pub event_log: Vec<TorrentEvent>,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub risk: Option<torrents::RiskAssessment>,
 }
 
 #[derive(Serialize)]
@@ -1063,6 +1067,7 @@ pub fn to_summary_dto(
         .get(&rec.source_id)
         .cloned()
         .unwrap_or_else(|| ("unknown".to_string(), "Unknown".to_string()));
+    let risk = torrents::assess_torrent(&rec.name, &rec.files, rec.category_id);
 
     TorrentSummaryDto {
         id: rec.id,
@@ -1086,6 +1091,7 @@ pub fn to_summary_dto(
         last_scraped_at: rec.last_scraped_at,
         created_at: rec.created_at,
         updated_at: rec.updated_at,
+        risk,
     }
 }
 
@@ -1100,6 +1106,7 @@ pub fn to_detail_dto(
         .get(&rec.source_id)
         .cloned()
         .unwrap_or_else(|| ("unknown".to_string(), "Unknown".to_string()));
+    let risk = torrents::assess_torrent(&rec.name, &rec.files, rec.category_id);
 
     TorrentDetailDto {
         id: rec.id,
@@ -1125,6 +1132,7 @@ pub fn to_detail_dto(
         event_log: rec.event_log,
         created_at: rec.created_at,
         updated_at: rec.updated_at,
+        risk,
     }
 }
 

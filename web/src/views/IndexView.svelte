@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import CategorySelect from '../components/CategorySelect.svelte';
   import Icon from '../components/Icon.svelte';
+  import PixelSkull from '../components/PixelSkull.svelte';
   import SwarmBar from '../components/SwarmBar.svelte';
   import { apiFetch, ApiError } from '../lib/api';
   import {
@@ -1203,6 +1204,11 @@
                     >
                       {item.name}
                     </a>
+                    {#if item.risk}
+                      <span class="virus-flag" title="Potential virus" role="img" aria-label="Potential virus">
+                        <PixelSkull size={16} />
+                      </span>
+                    {/if}
                     <div class="modern-rel-sub mono">
                       <span>hash:{item.magnet_hash.slice(0, 16)}</span>
                       <span class="modern-src-sub">
@@ -1587,6 +1593,11 @@
                     >
                       {item.name}
                     </a>
+                    {#if item.risk}
+                      <span class="virus-flag" title="Potential virus" role="img" aria-label="Potential virus">
+                        <PixelSkull size={16} />
+                      </span>
+                    {/if}
                     {#if isFresh(item.published_at) && !isFreshMode}
                       <span class="tag-new mono hide-sm">[NEW]</span>
                     {/if}
@@ -2550,6 +2561,22 @@
   .modern-rel-title:hover {
     color: var(--accent-strong);
     text-decoration: underline;
+  }
+
+  .virus-flag {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    vertical-align: middle;
+    margin-left: 6px;
+    color: #e53935;
+    cursor: help;
+    line-height: 0;
+  }
+
+  .virus-flag :global(svg) {
+    width: 16px;
+    height: 16px;
   }
 
   .modern-rel-sub {

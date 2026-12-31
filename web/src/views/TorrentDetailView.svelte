@@ -2,6 +2,7 @@
   import { untrack } from 'svelte';
   import CategorySelect from '../components/CategorySelect.svelte';
   import Icon from '../components/Icon.svelte';
+  import PixelSkull from '../components/PixelSkull.svelte';
   import SwarmBar from '../components/SwarmBar.svelte';
   import { apiFetch, ApiError } from '../lib/api';
   import { isAdmin } from '../lib/auth.svelte';
@@ -217,6 +218,29 @@
         </h2>
       </div>
       <div class="dossier-inner">
+      {#if torrent.risk}
+        <div class="alert alert-warning risk-warning" role="alert">
+          <span class="risk-warning-icon" aria-hidden="true"><PixelSkull size={18} /></span>
+          <div class="risk-warning-copy">
+            <strong class="risk-title">Potential virus</strong>
+            <span>This torrent contains files that can hide malware. Check the flagged files before opening anything.</span>
+            {#if torrent.risk.reasons.length > 0}
+              <ul class="risk-reasons">
+                {#each torrent.risk.reasons as reason (reason)}
+                  <li>{reason}</li>
+                {/each}
+              </ul>
+            {/if}
+            {#if torrent.risk.files.length > 0}
+              <div class="risk-files mono">
+                {#each torrent.risk.files as flagged (flagged)}
+                  <code>{flagged}</code>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        </div>
+      {/if}
       <div class="dossier-head">
         <div class="dossier-title-block">
           <h1 class="dossier-title">{torrent.name}</h1>
@@ -257,6 +281,19 @@
               <Icon name="external" size={14} />
               <span>Source</span>
             </a>
+          {/if}
+
+          {#if isAdmin()}
+            <button
+              type="button"
+              class={['btn', editOpen && 'btn-primary']}
+              aria-expanded={editOpen}
+              aria-controls={editOpen ? 'admin-edit-form' : undefined}
+              onclick={() => (editOpen = !editOpen)}
+            >
+              <Icon name="edit" size={14} />
+              <span>{editOpen ? 'Close editor' : 'Edit metadata'}</span>
+            </button>
           {/if}
         </div>
       </div>
@@ -337,20 +374,10 @@
       </div>
     </section>
 
-    {#if isAdmin()}
-      <section class="panel">
-        <div class="section-header" style={!editOpen ? 'margin-bottom: 0; border-bottom: 0' : ''}>
-          <h2 class="section-title">
-            <Icon name="edit" size={16} />
-            <span>Admin edit</span>
-          </h2>
-          <button type="button" class="btn btn-sm" onclick={() => (editOpen = !editOpen)}>
-            {editOpen ? 'Hide' : 'Edit metadata'}
-          </button>
-        </div>
-
-        {#if editOpen}
-          <form class="edit-form" onsubmit={saveAdminEdit}>
+    {#if isAdmin() && editOpen}
+      <section class="panel" aria-label="Admin edit">
+        <div class="panel-body">
+        <form class="edit-form" id="admin-edit-form" onsubmit={saveAdminEdit}>
             <div class="field">
               <label for="edit-name">Title</label>
               <input id="edit-name" class="input" type="text" bind:value={editName} required />
@@ -390,7 +417,7 @@
               </button>
             </div>
           </form>
-        {/if}
+        </div>
       </section>
     {/if}
 
@@ -567,6 +594,55 @@
     display: flex;
     flex-wrap: wrap;
     gap: var(--sp-2);
+  }
+
+  .risk-warning {
+    font-size: 13px;
+  }
+
+  .risk-warning-icon {
+    color: #e53935;
+    flex-shrink: 0;
+    padding-top: 1px;
+  }
+
+  .risk-warning-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .risk-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .risk-reasons {
+    margin: 0;
+    padding-left: 18px;
+    color: var(--text-secondary);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .risk-files {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    min-width: 0;
+  }
+
+  .risk-files code {
+    font-size: 13px;
+    color: var(--text-primary);
+    background: var(--bg-well);
+    border: 1px solid var(--border-subtle);
+    padding: 1px 5px;
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
 
   .hash-rows {

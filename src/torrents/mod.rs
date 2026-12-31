@@ -1,6 +1,7 @@
 pub mod committer;
 pub mod query;
 pub mod repo;
+pub mod risk;
 pub mod search;
 
 pub use committer::{spawn_outbox_committer, OutboxCommitterHandle};
@@ -15,4 +16,5 @@ pub use repo::{
     rebuild_tantivy_index, record_view, FreshCounts, FreshResult, NewTorrent, TorrentPatch,
     MAX_EVENTS_PER_TORRENT,
 };
+pub use risk::{assess_torrent, RiskAssessment};
 pub use search::{compute_facet_counts, search_torrents, FacetCounts, SearchResult};

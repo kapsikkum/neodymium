@@ -71,6 +71,11 @@ export interface MetaResponse {
   wire: WireItemDto[];
 }
 
+export interface TorrentRiskDto {
+  reasons: string[];
+  files: string[];
+}
+
 export interface TorrentSummaryDto {
   id: number;
   magnet_hash: string;
@@ -93,6 +98,7 @@ export interface TorrentSummaryDto {
   last_scraped_at: number | null;
   created_at: number;
   updated_at: number;
+  risk?: TorrentRiskDto | null;
 }
 
 export interface TorrentFile {
@@ -130,6 +136,7 @@ export interface TorrentDetailDto {
   event_log: TorrentEvent[];
   created_at: number;
   updated_at: number;
+  risk?: TorrentRiskDto | null;
 }
 
 export type FreshWindow = '1h' | '6h' | '24h' | '7d';

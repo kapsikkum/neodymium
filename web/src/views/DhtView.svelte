@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import Icon from '../components/Icon.svelte';
+  import PixelSkull from '../components/PixelSkull.svelte';
   import DhtTraffic from '../components/DhtTraffic.svelte';
   import SwarmBar from '../components/SwarmBar.svelte';
   import { apiFetch, ApiError } from '../lib/api';
@@ -520,6 +521,11 @@
                       >
                         {item.name}
                       </a>
+                      {#if item.risk}
+                        <span class="virus-flag" title="Potential virus" role="img" aria-label="Potential virus">
+                          <PixelSkull size={16} />
+                        </span>
+                      {/if}
                       <span class="hash mono muted hide-sm">
                         {item.magnet_hash.slice(0, 8)}
                       </span>
@@ -831,6 +837,22 @@
 
   .hash {
     margin-left: 8px;
+  }
+
+  .virus-flag {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    vertical-align: middle;
+    margin-left: 6px;
+    color: #e53935;
+    cursor: help;
+    line-height: 0;
+  }
+
+  .virus-flag :global(svg) {
+    width: 16px;
+    height: 16px;
   }
 
   @container dht-deck (max-width: 740px) {

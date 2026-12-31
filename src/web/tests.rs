@@ -916,6 +916,7 @@ async fn torrent_detail_view_patch_meta_and_search_filters() {
     let list: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(list["total"], 1);
     assert_eq!(list["items"][0]["id"], tid);
+    assert!(list["items"][0].get("risk").is_none());
 
     // Detail view increments view_count and logs "viewed".
     let (status, _, body) = app
@@ -930,6 +931,7 @@ async fn torrent_detail_view_patch_meta_and_search_filters() {
     assert_eq!(status, StatusCode::OK);
     let detail: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(detail["view_count"], 1);
+    assert!(detail.get("risk").is_none());
     assert!(detail["event_log"]
         .as_array()
         .unwrap()
@@ -965,6 +967,93 @@ async fn torrent_detail_view_patch_meta_and_search_filters() {
         .unwrap()
         .iter()
         .any(|e| e["kind"] == "edited"));
+
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn torrent_risk_metadata_is_exposed_when_flagged() {
+    let app = TestHarness::new().await;
+    let (cookie, _, _) = app.setup_admin().await;
+    let src = app.seed_source("yts", "YTS").await;
+
+    let h = "ab".repeat(20);
+    let recs = app
+        .state
+        .store
+        .blocking(move |s| {
+            torrents::index_torrents(
+                &s,
+                vec![NewTorrent {
+                    magnet_hash: h.clone(),
+                    magnet_url: format!("magnet:?xt=urn:btih:{h}"),
+                    name: "Film.2024.1080p".to_string(),
+                    description: None,
+                    canonical_url: None,
+                    published_at: 1_712_000_000,
+                    size_in_bytes: 2_000_000_000,
+                    seeders: Some(10),
+                    leechers: Some(1),
+                    category_id: 2040,
+                    source_id: src.id,
+                    is_dht: false,
+                    files: vec![
+                        TorrentFile {
+                            path: "Film.2024.1080p.mkv".to_string(),
+                            size: 2_000_000_000,
+                        },
+                        TorrentFile {
+                            path: "Codec.Installer.exe".to_string(),
+                            size: 5_000_000,
+                        },
+                    ],
+                }],
+            )
+        })
+        .await
+        .unwrap();
+    let tid = recs[0].id;
+
+    let (status, _, body) = app
+        .send(
+            Request::builder()
+                .uri("/api/v1/torrents")
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let list: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(list["items"][0]["id"], tid);
+    let reasons = list["items"][0]["risk"]["reasons"].as_array().unwrap();
+    assert!(reasons
+        .iter()
+        .any(|r| r == "Program or script inside a video torrent"));
+    let files = list["items"][0]["risk"]["files"].as_array().unwrap();
+    assert!(files.iter().any(|f| f == "Codec.Installer.exe"));
+
+    let (status, _, body) = app
+        .send(
+            Request::builder()
+                .uri(format!("/api/v1/torrents/{tid}"))
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let detail: Value = serde_json::from_slice(&body).unwrap();
+    assert!(detail["risk"]["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r == "Program or script inside a video torrent"));
+    assert!(detail["risk"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f == "Codec.Installer.exe"));
 
     app.shutdown().await;
 }
