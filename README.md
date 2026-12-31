@@ -2,7 +2,9 @@
   <img src="web/public/favicon.svg" width="128" height="128" alt="Neodymium logo">
 </p>
 
-<h1 align="center">Neodymium</h1>
+<p align="center">
+  <img src="docs/neodymium-metalheart.png" width="420" alt="Neodymium">
+</p>
 
 <p align="center">
   <strong>Self-hosted, single-binary pure-Rust BitTorrent DHT crawler, multi-site meta-search indexer, and Torznab server.</strong><br>
