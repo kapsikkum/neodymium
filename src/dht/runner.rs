@@ -12,7 +12,7 @@ use crate::dht::crawler::{self, CrawlerConfig};
 use crate::dht::krpc::INFO_HASH_LEN;
 use crate::dht::node::{DhtError, DhtNode, Transport, UdpTransport};
 use crate::dht::presets::{normalize_settings, resolve_settings, EffectiveDhtConfig};
-use crate::dht::stats::{DhtEvent, DhtStats, DhtStatsSnapshot};
+use crate::dht::stats::{DhtEvent, DhtRateSample, DhtStats, DhtStatsSnapshot};
 use crate::dht::table::NodeTable;
 use crate::torrents::{self, OutboxCommitterHandle};
 
@@ -162,6 +162,11 @@ impl DhtRunner {
     /// Return the latest non-blocking DHT telemetry snapshot.
     pub fn status(&self) -> DhtStatsSnapshot {
         self.stats.snapshot()
+    }
+
+    /// Return recent emitted rates in chronological order.
+    pub fn history(&self) -> Vec<DhtRateSample> {
+        self.stats.history()
     }
 
     /// Subscribe to live `DhtEvent::Stats` and `DhtEvent::Discovered` SSE updates.

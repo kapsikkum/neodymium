@@ -448,6 +448,17 @@ pub fn parse_age_filter(input: &str) -> Option<i64> {
     Some(secs.round() as i64)
 }
 
+/// Parse an allowed Fresh feed window (`1h`, `6h`, `24h`, `7d`) into seconds.
+pub fn parse_fresh_window(input: &str) -> Option<i64> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "1h" => Some(3_600),
+        "6h" => Some(21_600),
+        "24h" => Some(86_400),
+        "7d" => Some(604_800),
+        _ => None,
+    }
+}
+
 /// Lowercase and fold common Latin diacritics/ligatures while preserving punctuation and CJK.
 pub(crate) fn fold_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -816,6 +827,18 @@ mod tests {
 
         let q_only_excl = ParsedQuery::parse("-cam -*ts");
         assert!(q_only_excl.remote_terms().is_empty());
+    }
+
+    #[test]
+    fn fresh_window_parser_accepts_only_allowed_windows() {
+        assert_eq!(parse_fresh_window("1h"), Some(3_600));
+        assert_eq!(parse_fresh_window("6h"), Some(21_600));
+        assert_eq!(parse_fresh_window("24h"), Some(86_400));
+        assert_eq!(parse_fresh_window("7d"), Some(604_800));
+        assert_eq!(parse_fresh_window(" 24H "), Some(86_400));
+        assert_eq!(parse_fresh_window("30m"), None);
+        assert_eq!(parse_fresh_window("1d"), None);
+        assert_eq!(parse_fresh_window(""), None);
     }
 
     #[test]

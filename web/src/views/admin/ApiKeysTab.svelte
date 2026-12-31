@@ -18,10 +18,14 @@
 
   let revealedKey = $state<string | null>(null);
   let revealedName = $state<string | null>(null);
+  let revealedId = $state<number | null>(null);
+  let revealedScopes = $state<string[]>([]);
   let copiedField = $state<string | null>(null);
   let revokeConfirmId = $state<number | null>(null);
+  let revoking = $state(false);
 
   const originUrl = $derived(typeof window !== 'undefined' ? window.location.origin : '');
+  const revokeTarget = $derived(keys.find((k) => k.id === revokeConfirmId) ?? null);
 
   async function loadKeys() {
     loading = true;
@@ -55,6 +59,8 @@
       });
       revealedKey = res.raw_key;
       revealedName = res.record.name;
+      revealedId = res.record.id;
+      revealedScopes = res.record.scopes;
       newName = '';
       keys = [res.record, ...keys];
       pushToast(`Created API key ${res.record.name}`, 'ok');
@@ -66,15 +72,25 @@
   }
 
   async function revokeKey(id: number) {
+    if (revoking) return;
+    revoking = true;
     try {
       await apiFetch<{ revoked: boolean }>(`/api/v1/admin/api-keys/${id}`, {
         method: 'DELETE',
       });
       revokeConfirmId = null;
+      if (id === revealedId) {
+        revealedKey = null;
+        revealedName = null;
+        revealedId = null;
+        revealedScopes = [];
+      }
       await loadKeys();
       pushToast('API key revoked', 'ok');
     } catch (err) {
       pushToast(err instanceof ApiError ? err.message : 'Revoke failed', 'error');
+    } finally {
+      revoking = false;
     }
   }
 
@@ -134,12 +150,7 @@
       <div class="kv-box">
         <span class="kv-label">API Key</span>
         <div class="kv-val-row">
-          <span class="kv-val muted">{revealedKey ? revealedKey : 'Create or use saved torznab key'}</span>
-          {#if revealedKey}
-            <button type="button" class="btn btn-sm btn-icon" onclick={() => copy('API Key', revealedKey!)} title="Copy API key">
-              <Icon name={copiedField === 'API Key' ? 'check' : 'copy'} size={14} />
-            </button>
-          {/if}
+          <span class="kv-val muted">{revealedKey ? (revealedScopes.includes('torznab') ? 'See created key below' : 'Created key lacks torznab scope') : 'Create or use saved torznab key'}</span>
         </div>
       </div>
     </div>
@@ -188,7 +199,7 @@
       <div class="reveal-box">
         <div class="reveal-head">
           <Icon name="check" size={14} />
-          <span>Key <strong>{revealedName}</strong> created. Copy it now; it cannot be displayed again.</span>
+          <span>Key <strong>{revealedName}</strong> created. Copy it now; it cannot be displayed again.{#if !revealedScopes.includes('torznab')} It has no torznab scope and cannot be used with Prowlarr.{/if}</span>
         </div>
         <div class="reveal-row">
           <code class="mono reveal-code">{revealedKey}</code>
@@ -262,6 +273,7 @@
                       <button
                         type="button"
                         class="btn btn-sm btn-danger"
+                        disabled={revoking}
                         onclick={() => (revokeConfirmId = k.id)}
                       >
                         Revoke
@@ -280,11 +292,11 @@
       <div class="hazard-box" style="margin-top: var(--sp-3)">
         <div class="hazard-stripe"></div>
         <div class="hazard-box-body" style="justify-content: space-between; align-items: center; flex-wrap: wrap">
-          <span>Revoke API key #{revokeConfirmId}. Connected clients using it will receive 401 immediately.</span>
+          <span>{revokeTarget ? `Revoke API key ${revokeTarget.name} (${revokeTarget.key_prefix})?` : `Revoke API key #${revokeConfirmId}?`} Connected clients using it will receive 401 immediately.</span>
           <div class="btn-row">
-            <button type="button" class="btn btn-sm" onclick={() => (revokeConfirmId = null)}>Cancel</button>
-            <button type="button" class="btn btn-sm btn-danger" onclick={() => revokeKey(revokeConfirmId!)}>
-              Confirm revoke
+            <button type="button" class="btn btn-sm" disabled={revoking} onclick={() => (revokeConfirmId = null)}>Cancel</button>
+            <button type="button" class="btn btn-sm btn-danger" disabled={revoking} onclick={() => revokeKey(revokeConfirmId!)}>
+              {revoking ? 'Revoking' : 'Confirm revoke'}
             </button>
           </div>
         </div>
@@ -318,7 +330,8 @@
   }
 
   .kv-label {
-    font-size: 11px;
+    font-size: 12px;
+    font-weight: 600;
     color: var(--text-muted);
   }
 
@@ -330,7 +343,7 @@
   }
 
   .kv-val {
-    font-size: 12px;
+    font-size: 13px;
     color: var(--text-primary);
     word-break: break-all;
   }
@@ -363,7 +376,8 @@
     display: flex;
     align-items: center;
     gap: var(--sp-2);
-    font-size: 12px;
+    font-size: 13px;
+    font-weight: 600;
     color: var(--ok);
   }
 

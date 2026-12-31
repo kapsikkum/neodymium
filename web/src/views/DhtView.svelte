@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onMount } from 'svelte';
   import Icon from '../components/Icon.svelte';
+  import DhtTraffic from '../components/DhtTraffic.svelte';
   import SwarmBar from '../components/SwarmBar.svelte';
   import { apiFetch, ApiError } from '../lib/api';
   import { isAdmin } from '../lib/auth.svelte';
@@ -8,7 +9,6 @@
     copyText,
     formatBytes,
     formatNumber,
-    formatRate,
     formatRelativeAge,
     sceneBadge,
   } from '../lib/format';
@@ -20,6 +20,7 @@
     DhtSettingsRecord,
     DhtStatsSnapshot,
     DhtStatusResponse,
+    DhtTrafficSample,
     TorrentSummaryDto,
   } from '../lib/types';
 
@@ -32,22 +33,30 @@
   let settings = $state<DhtSettingsRecord | null>(null);
   let presets = $state<DhtPresetInfo[]>([]);
   let stats = $state<DhtStatsSnapshot | null>(null);
+  let history = $state.raw<DhtTrafficSample[]>([]);
   let latest = $state<TorrentSummaryDto[]>([]);
   let loading = $state(true);
   let saving = $state(false);
   let error = $state<string | null>(null);
-  let streamState = $state<'connecting' | 'live' | 'reconnecting'>('connecting');
+  let streamState = $state<'connecting' | 'connected' | 'reconnecting'>('connecting');
   let copiedId = $state<number | null>(null);
 
-  let selectedPreset = $state('off');
-  let enabled = $state(false);
+  let editingCustom = $state(false);
   let customPps = $state(40);
   let customFetches = $state(16);
 
   let es: EventSource | null = null;
   let reconnectTimer: number | null = null;
   let destroyed = false;
+  let streamRevision = 0;
+  let hasServerTime = false;
   const modern = $derived(isModernTheme(themeState.current));
+  const confirmedPreset = $derived(settings?.enabled ? settings.preset : 'off');
+  const crawlerState = $derived.by(() => {
+    if (!stats) return 'Awaiting telemetry';
+    if (!stats.running) return 'Stopped';
+    return stats.sampling_paused_backpressure ? 'Sampling paused' : 'Running';
+  });
 
   const CONNTRACK_THRESHOLD = 4000;
   const gaugeMax = $derived(
@@ -65,23 +74,78 @@
   });
 
   function syncForm(rec: DhtSettingsRecord) {
-    enabled = rec.enabled;
-    selectedPreset = rec.enabled ? rec.preset : 'off';
+    editingCustom = rec.enabled && rec.preset === 'custom';
     customPps = rec.max_pps > 0 ? rec.max_pps : 40;
     customFetches = rec.max_fetches > 0 ? rec.max_fetches : 16;
+  }
+
+  // Preset retained by the server while the crawler is off.
+  function rememberedPreset(): string {
+    const preset = settings?.preset;
+    return preset === 'gentle' || preset === 'normal' || preset === 'max' || preset === 'custom'
+      ? preset
+      : 'gentle';
+  }
+
+  function validTime(ts: number | undefined): ts is number {
+    return typeof ts === 'number' && Number.isFinite(ts) && ts > 0;
+  }
+
+  function mergeTraffic(samples: DhtTrafficSample[], current?: DhtTrafficSample) {
+    const merged = new Map<number, DhtTrafficSample>();
+    for (const sample of current ? [...samples, ...history, current] : [...samples, ...history]) {
+      if (
+        validTime(sample.sampled_at) &&
+        [sample.bytes_in_per_sec, sample.bytes_out_per_sec, sample.packets_per_sec]
+          .every((rate) => Number.isFinite(rate) && rate >= 0)
+      ) {
+        merged.set(sample.sampled_at, sample);
+      }
+    }
+    const sorted = [...merged.values()].sort((a, b) => a.sampled_at - b.sampled_at);
+    const end = sorted.at(-1)?.sampled_at;
+    history = end === undefined
+      ? []
+      : sorted.filter((sample) => sample.sampled_at >= end - 120).slice(-121);
+  }
+
+  function ingestStats(snap: DhtStatsSnapshot, samples: DhtTrafficSample[], revision?: number) {
+    const fromStream = revision === undefined;
+    const timestamp = validTime(snap.sampled_at) ? snap.sampled_at : undefined;
+    const previous = stats?.sampled_at;
+    const streamAdvanced = !fromStream && revision !== streamRevision;
+    const accept = timestamp !== undefined && validTime(previous)
+      ? timestamp > previous || (timestamp === previous && !streamAdvanced)
+      : !streamAdvanced;
+
+    if (!hasServerTime && (timestamp !== undefined || samples.some((s) => validTime(s.sampled_at)))) {
+      history = [];
+      hasServerTime = true;
+    }
+    // Old servers have no clock in their frames. Time only samples actually received on SSE.
+    const sampleTime = timestamp ?? (fromStream && !hasServerTime ? Math.floor(Date.now() / 1000) : undefined);
+    const current = sampleTime === undefined ? undefined : { ...snap, sampled_at: sampleTime };
+    mergeTraffic(current && !accept ? [...samples, current] : samples, accept ? current : undefined);
+    if (accept) {
+      stats = snap;
+      onStats?.(snap);
+    }
   }
 
   async function loadStatus() {
     loading = true;
     error = null;
+    const revision = streamRevision;
     try {
       const res = await apiFetch<DhtStatusResponse>('/api/v1/dht/status');
       settings = res.settings;
       presets = res.presets;
-      stats = res.stats;
-      latest = res.latest;
+      ingestStats(res.stats, res.history ?? [], revision);
+      const seenIds = new Set(latest.map((item) => item.id));
+      const seenHashes = new Set(latest.map((item) => item.magnet_hash));
+      latest = [...latest, ...res.latest.filter((item) => !seenIds.has(item.id) && !seenHashes.has(item.magnet_hash))]
+        .slice(0, 100);
       syncForm(res.settings);
-      onStats?.(res.stats);
     } catch (err) {
       error = err instanceof ApiError ? err.message : 'Failed to load DHT status';
     } finally {
@@ -109,15 +173,15 @@
     es = src;
 
     src.onopen = () => {
-      streamState = 'live';
+      streamState = 'connected';
     };
 
     src.addEventListener('stats', (ev) => {
-      streamState = 'live';
+      streamState = 'connected';
       try {
         const snap = JSON.parse((ev as MessageEvent<string>).data) as DhtStatsSnapshot;
-        stats = snap;
-        onStats?.(snap);
+        streamRevision += 1;
+        ingestStats(snap, []);
       } catch {
         // Ignore malformed stats frame.
       }
@@ -151,14 +215,24 @@
     if (!isAdmin() || saving) return;
     saving = true;
     error = null;
+    const revision = streamRevision;
     try {
       const effectiveEnabled = nextEnabled && nextPreset !== 'off';
+      const remembered = effectiveEnabled ? nextPreset : rememberedPreset();
+      const customLimits = effectiveEnabled
+        ? {
+            max_pps: Math.max(1, Math.min(500, Number(customPps) || 20)),
+            max_fetches: Math.max(1, Math.min(128, Number(customFetches) || 8)),
+          }
+        : {
+            max_pps: settings?.max_pps || Math.max(1, Math.min(500, Number(customPps) || 20)),
+            max_fetches: settings?.max_fetches || Math.max(1, Math.min(128, Number(customFetches) || 8)),
+          };
       const payload = {
         enabled: effectiveEnabled,
-        preset: effectiveEnabled ? nextPreset : 'off',
-        max_pps: nextPreset === 'custom' ? Math.max(1, Math.min(500, Number(customPps) || 20)) : undefined,
-        max_fetches:
-          nextPreset === 'custom' ? Math.max(1, Math.min(128, Number(customFetches) || 8)) : undefined,
+        preset: remembered,
+        max_pps: remembered === 'custom' ? customLimits.max_pps : undefined,
+        max_fetches: remembered === 'custom' ? customLimits.max_fetches : undefined,
       };
       const res = await apiFetch<DhtStatusResponse>('/api/v1/dht/settings', {
         method: 'PUT',
@@ -166,9 +240,8 @@
       });
       settings = res.settings;
       presets = res.presets;
-      stats = res.stats;
+      ingestStats(res.stats, res.history ?? [], revision);
       syncForm(res.settings);
-      onStats?.(res.stats);
       pushToast(
         res.settings.enabled
           ? `DHT crawler set to ${res.settings.preset}`
@@ -184,25 +257,22 @@
   }
 
   function handlePresetClick(presetId: string) {
-    selectedPreset = presetId;
-    if (presetId === 'off') {
-      enabled = false;
-      void saveSettings(false, 'off');
-    } else if (presetId === 'custom') {
-      enabled = true;
-    } else {
-      enabled = true;
-      void saveSettings(true, presetId);
+    if (presetId === 'custom') {
+      // Editing limits does not change the running preset until submission.
+      editingCustom = !editingCustom;
+      return;
     }
+    void saveSettings(presetId !== 'off', presetId);
   }
 
   function togglePower() {
-    if (enabled) {
+    if (!settings || saving) return;
+    if (settings.enabled) {
       void saveSettings(false, 'off');
-    } else {
-      const target = selectedPreset === 'off' ? 'gentle' : selectedPreset;
-      void saveSettings(true, target);
+      return;
     }
+    const target = editingCustom ? 'custom' : rememberedPreset();
+    void saveSettings(true, target);
   }
 
   async function copyMagnet(item: TorrentSummaryDto, ev: Event) {
@@ -221,44 +291,19 @@
     void loadStatus();
     connectStream();
     return () => {
+      destroyed = true;
       closeStream();
     };
-  });
-
-  onDestroy(() => {
-    destroyed = true;
-    closeStream();
   });
 </script>
 
 <div class="dht-page">
   <div class="page-head">
-    <div>
-      <h1 class="page-title">DHT Control Deck</h1>
-      <div class="muted" style="font-size: 12px">
-        Live BitTorrent DHT crawler pacing, router conntrack load, and stream output
-      </div>
-    </div>
+    <h1 class="page-title">DHT Control Deck</h1>
 
-    <div class="stream-badge mono">
-      <span
-        class={[
-          'led',
-          streamState === 'live' && stats?.running && 'ok',
-          streamState === 'live' && !stats?.running && 'active',
-          streamState !== 'live' && 'warn',
-        ]}
-      ></span>
-      <span>
-        {#if streamState === 'live'}
-          telemetry live
-        {:else if streamState === 'reconnecting'}
-          reconnecting
-        {:else}
-          connecting
-        {/if}
-      </span>
-    </div>
+    {#if streamState === 'reconnecting'}
+      <div class="stream-note" role="status">Reconnecting to updates…</div>
+    {/if}
   </div>
 
   {#if error}
@@ -268,247 +313,176 @@
     </div>
   {/if}
 
-  {#if loading && !stats}
-    <div class="panel muted">Loading DHT telemetry</div>
+  {#if !settings}
+    <div class="panel">
+      <div class="panel-body unavailable">
+        <span class="muted">{loading ? 'Loading DHT telemetry…' : 'DHT telemetry unavailable'}</span>
+        {#if !loading}
+          <button type="button" class="btn" onclick={() => void loadStatus()}>Retry</button>
+        {/if}
+      </div>
+    </div>
   {:else}
-    <!-- Control Deck -->
-    <section class="panel">
+    <section class="panel" aria-labelledby="dht-control-heading">
       <div class="section-header">
-        <h2 class="section-title">
+        <h2 class="section-title" id="dht-control-heading">
           <Icon name="bolt" size={16} />
           <span>Crawler control</span>
         </h2>
 
         <div class="power-row">
-          <span class="mono muted" style="font-size: 12px">
-            {stats?.running ? `active · ${stats.preset}` : 'stopped'}
-          </span>
+          <span>{crawlerState}</span>
           {#if isAdmin()}
             <button
               type="button"
-              class={['btn btn-sm', enabled ? 'btn-danger' : 'btn-primary']}
+              class={['btn', settings.enabled ? 'btn-danger' : 'btn-primary']}
               disabled={saving}
               onclick={togglePower}
             >
-              <span>{enabled ? 'Disable DHT' : 'Enable DHT'}</span>
+              {settings.enabled ? 'Disable DHT' : 'Enable DHT'}
             </button>
           {:else}
-            <span class="tag">Read only</span>
+            <span class="muted">Read only</span>
           {/if}
         </div>
       </div>
 
-      <div>
-        <div class="preset-grid">
-        {#each presets as p (p.id)}
+      <div class="panel-body">
+        <div class="preset-grid" role="group" aria-label="Crawler rate preset">
+          {#each presets as p (p.id)}
+            <button
+              type="button"
+              class={['preset-card', confirmedPreset === p.id && 'selected', p.id === 'max' && 'max-card']}
+              aria-pressed={confirmedPreset === p.id}
+              disabled={!isAdmin() || saving}
+              title={p.note}
+              onclick={() => handlePresetClick(p.id)}
+            >
+              <span class="preset-name">{p.label}</span>
+              <span class="preset-nums mono">
+                {p.id === 'off' ? 'No crawling' : `${p.max_pps} pps · ${p.max_fetches} fetches`}
+              </span>
+              {#if p.id === 'max'}<span class="preset-risk">Router risk</span>{/if}
+            </button>
+          {/each}
           <button
             type="button"
-            class={[
-              'preset-card',
-              selectedPreset === p.id && (p.id === 'off' ? !enabled : enabled) && 'selected',
-              p.id === 'max' && 'max-card',
-            ]}
+            class={['preset-card', confirmedPreset === 'custom' && 'selected', editingCustom && 'editing']}
+            aria-pressed={confirmedPreset === 'custom'}
+            aria-expanded={isAdmin() ? editingCustom : undefined}
+            aria-controls={isAdmin() && editingCustom ? 'dht-custom-limits' : undefined}
             disabled={!isAdmin() || saving}
-            onclick={() => handlePresetClick(p.id)}
+            onclick={() => handlePresetClick('custom')}
           >
-            {#if p.id === 'max'}
-              <div class="hazard-stripe"></div>
-            {/if}
-            <div class="preset-body">
-              <div class="preset-top">
-                <span class="preset-name">{p.label}</span>
-                <span
-                  class={[
-                    'led',
-                    selectedPreset === p.id && (p.id === 'off' ? !enabled : enabled) && p.id !== 'off' && p.id !== 'max' && 'ok',
-                    selectedPreset === p.id && enabled && p.id === 'max' && 'warn',
-                    (!(selectedPreset === p.id && (p.id === 'off' ? !enabled : enabled)) || p.id === 'off') && 'off',
-                  ]}
-                ></span>
-              </div>
-              <div class="preset-nums mono">
-                {p.max_pps} pps · {p.max_fetches} fetch
-              </div>
-              <div class="preset-sub mono muted">
-                conntrack ~{formatNumber(p.conntrack_steady)} ({formatNumber(p.conntrack_peak)} peak)
-              </div>
-              <div class="preset-note">{p.note}</div>
-            </div>
-          </button>
-        {/each}
-
-        <button
-          type="button"
-          class={['preset-card', selectedPreset === 'custom' && enabled && 'selected']}
-          disabled={!isAdmin() || saving}
-          onclick={() => handlePresetClick('custom')}
-        >
-          <div class="preset-body">
-            <div class="preset-top">
-              <span class="preset-name">Custom</span>
-              <span class={['led', selectedPreset === 'custom' && enabled ? 'active' : 'off']}></span>
-            </div>
-            <div class="preset-nums mono">
-              {customPps} pps · {customFetches} fetch
-            </div>
-            <div class="preset-sub mono muted">
-              bounds 1–500 pps / 1–128 fetch
-            </div>
-            <div class="preset-note">Manual packet rate and metadata fetch cap.</div>
-          </div>
-        </button>
-      </div>
-
-      {#if selectedPreset === 'max' && enabled}
-        <div class="hazard-box" style="margin-top: var(--sp-3)">
-          <div class="hazard-stripe"></div>
-          <div class="hazard-box-body">
-            <Icon name="alert-triangle" size={16} />
-            <span>
-              Max preset targets 6,500 steady and ~8,950 peak 2-minute NAT conntrack entries.
-              This exceeds typical 4,000-entry consumer router tables and can drop home LAN connections.
-              Use only on a VPS or behind a capable router.
+            <span class="preset-name">Custom</span>
+            <span class="preset-nums mono">
+              {confirmedPreset === 'custom' ? `${settings.max_pps} pps · ${settings.max_fetches} fetches` : 'Manual limits'}
             </span>
-          </div>
-        </div>
-      {/if}
-
-      {#if isAdmin() && selectedPreset === 'custom'}
-        <form
-          class="custom-bar"
-          onsubmit={(e) => {
-            e.preventDefault();
-            void saveSettings(true, 'custom');
-          }}
-        >
-          <div class="field" style="max-width: 160px">
-            <label for="dht-pps">Max packets/s (1–500)</label>
-            <input
-              id="dht-pps"
-              class="input input-sm mono"
-              type="number"
-              min="1"
-              max="500"
-              bind:value={customPps}
-            />
-          </div>
-
-          <div class="field" style="max-width: 180px">
-            <label for="dht-fetches">Max fetches (1–128)</label>
-            <input
-              id="dht-fetches"
-              class="input input-sm mono"
-              type="number"
-              min="1"
-              max="128"
-              bind:value={customFetches}
-            />
-          </div>
-
-          <button type="submit" class="btn btn-primary btn-sm" disabled={saving} style="align-self: flex-end">
-            Apply custom limits
           </button>
-        </form>
-      {/if}
-
-      {#if settings}
-        <div class="muted mono" style="font-size: 11px; margin-top: var(--sp-3)">
-          Effective caps: {stats?.max_pps ?? settings.max_pps} pps · {stats?.max_fetches ?? settings.max_fetches} concurrent metadata fetches
         </div>
-      {/if}
-      </div>
-    </section>
 
-    <!-- Router Conntrack Gauge -->
-    <section class="panel">
-      <div class="section-header">
-        <h2 class="section-title">
-          <Icon name="server" size={16} />
-          <span>Router conntrack telemetry (2m rolling window)</span>
-        </h2>
-        <span class="mono" style="font-size: 12px; font-weight: 500">
-          {formatNumber(stats?.conntrack_estimate_2m ?? 0)} / {formatNumber(gaugeMax)}
-        </span>
-      </div>
-
-      <div>
-      <div class="gauge-wrap">
-        <div class="gauge-track" role="meter" aria-valuenow={stats?.conntrack_estimate_2m ?? 0} aria-valuemin={0} aria-valuemax={gaugeMax} aria-label="Estimated 2-minute conntrack entries">
-          <div class="gauge-fill gauge-{conntrackLevel}" style="transform: scaleX({conntrackPct / 100})"></div>
-          <div class="gauge-marker" style="left: {thresholdPct}%">
-            <span class="marker-label mono">4,000 consumer limit</span>
+        {#if confirmedPreset === 'max'}
+          <div class="hazard-box">
+            <div class="hazard-stripe"></div>
+            <div class="hazard-box-body">
+              <Icon name="alert-triangle" size={16} />
+              <span>
+                Max preset targets 6,500 steady and ~8,950 peak 2-minute NAT conntrack entries.
+                This exceeds typical 4,000-entry consumer router tables and can drop home LAN connections.
+                Use only on a VPS or behind a capable router.
+              </span>
+            </div>
           </div>
-        </div>
-        <div class="gauge-axis mono muted">
-          <span>0</span>
-          <span>{formatNumber(Math.round(gaugeMax / 2))}</span>
-          <span>{formatNumber(gaugeMax)}</span>
-        </div>
-      </div>
+        {/if}
 
-      <div class="stat-grid" style="margin-top: var(--sp-4)">
-        <div class="stat-card">
-          <span class="stat-label">Packets/s</span>
-          <span class="stat-value">{(stats?.packets_per_sec ?? 0).toFixed(1)}</span>
-          <span class="stat-sub">total {formatNumber(stats?.packets_sent_total ?? 0)}</span>
-        </div>
-
-        <div class="stat-card">
-          <span class="stat-label">Bandwidth out / in</span>
-          <span class="stat-value" style="font-size: 15px">
-            {formatRate(stats?.bytes_out_per_sec ?? 0)}
-          </span>
-          <span class="stat-sub">in {formatRate(stats?.bytes_in_per_sec ?? 0)}</span>
-        </div>
-
-        <div class="stat-card">
-          <span class="stat-label">Known nodes</span>
-          <span class="stat-value">{formatNumber(stats?.known_nodes ?? 0)}</span>
-          <span class="stat-sub">sampled {formatNumber(stats?.hashes_sampled ?? 0)}</span>
-        </div>
-
-        <div class="stat-card">
-          <span class="stat-label">
-            <span>Fetch queue</span>
-            <span
-              class={[
-                'led',
-                stats?.sampling_paused_backpressure && 'warn',
-                !stats?.sampling_paused_backpressure && stats?.running && 'ok',
-                !stats?.running && 'off',
-              ]}
-              title={stats?.sampling_paused_backpressure ? 'Backpressure active' : 'Normal'}
-            ></span>
-          </span>
-          <span class="stat-value">{formatNumber(stats?.fetch_queue_len ?? 0)}</span>
-          <span class="stat-sub">
-            active {stats?.active_fetches ?? 0}{#if stats?.sampling_paused_backpressure} · paused{/if}
-          </span>
-        </div>
-
-        <div class="stat-card">
-          <span class="stat-label">Indexed / Blocked</span>
-          <span class="stat-value">{formatNumber(stats?.torrents_indexed ?? 0)}</span>
-          <span class="stat-sub">
-            blocked {formatNumber(stats?.torrents_blocked ?? 0)} · timeouts {formatNumber(stats?.metadata_timeouts ?? 0)}
-          </span>
-        </div>
-      </div>
+        {#if isAdmin() && editingCustom}
+          <form
+            class="custom-bar"
+            id="dht-custom-limits"
+            onsubmit={(e) => {
+              e.preventDefault();
+              void saveSettings(true, 'custom');
+            }}
+          >
+            <div class="field">
+              <label for="dht-pps">Max packets/s (1–500)</label>
+              <input id="dht-pps" class="input mono" type="number" min="1" max="500" bind:value={customPps} />
+            </div>
+            <div class="field">
+              <label for="dht-fetches">Max fetches (1–128)</label>
+              <input id="dht-fetches" class="input mono" type="number" min="1" max="128" bind:value={customFetches} />
+            </div>
+            <button type="submit" class="btn btn-primary" disabled={saving}>Apply custom limits</button>
+          </form>
+        {/if}
       </div>
     </section>
 
-    <!-- Live Stream Table -->
-    <section class="panel">
+    <div class="monitor-grid">
+      <section class="panel" aria-labelledby="dht-traffic-heading">
+        <div class="section-header">
+          <h2 class="section-title" id="dht-traffic-heading">
+            <Icon name="layers" size={16} />
+            <span>Traffic monitor</span>
+          </h2>
+        </div>
+        <div class="panel-body">
+          <DhtTraffic {history} {stats} />
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="dht-stats-heading">
+        <div class="section-header">
+          <h2 class="section-title" id="dht-stats-heading">
+            <Icon name="server" size={16} />
+            <span>Router load &amp; statistics</span>
+          </h2>
+        </div>
+        <div class="panel-body">
+          <div class="gauge-head">
+            <span>Conntrack <span class="muted">/ 2 min</span></span>
+            <strong class="mono">{formatNumber(stats?.conntrack_estimate_2m)}</strong>
+          </div>
+          {#if stats}
+            <div class="gauge-track" role="meter" aria-valuenow={stats.conntrack_estimate_2m} aria-valuemin={0} aria-valuemax={gaugeMax} aria-label="Estimated 2-minute conntrack entries" aria-describedby="dht-threshold">
+              <div class="gauge-fill gauge-{conntrackLevel}" style:width={`${conntrackPct}%`}></div>
+              <div class="gauge-marker" style:left={`${thresholdPct}%`}></div>
+            </div>
+            <div class="gauge-axis mono muted" aria-hidden="true">
+              <span>0</span>
+              <span>{formatNumber(gaugeMax)}</span>
+            </div>
+          {/if}
+          <p class="threshold" id="dht-threshold">{formatNumber(CONNTRACK_THRESHOLD)} entries · consumer router threshold</p>
+
+          <dl class="stats-list">
+            <div><dt>Packets sent</dt><dd>{formatNumber(stats?.packets_sent_total)}</dd></div>
+            <div><dt>Known nodes</dt><dd>{formatNumber(stats?.known_nodes)}</dd></div>
+            <div><dt>Hashes sampled</dt><dd>{formatNumber(stats?.hashes_sampled)}</dd></div>
+            <div><dt>Queued / active fetches</dt><dd>{formatNumber(stats?.fetch_queue_len)} / {formatNumber(stats?.active_fetches)}</dd></div>
+            <div><dt>Indexed / blocked</dt><dd>{formatNumber(stats?.torrents_indexed)} / {formatNumber(stats?.torrents_blocked)}</dd></div>
+            <div><dt>Metadata timeouts</dt><dd>{formatNumber(stats?.metadata_timeouts)}</dd></div>
+          </dl>
+          {#if stats?.sampling_paused_backpressure}
+            <p class="threshold">Hash sampling paused while the fetch queue drains.</p>
+          {/if}
+        </div>
+      </section>
+    </div>
+
+    <!-- Latest discoveries table -->
+    <section class="panel" aria-labelledby="dht-discoveries-heading">
       <div class="section-header">
-        <h2 class="section-title">
+        <h2 class="section-title" id="dht-discoveries-heading">
           <Icon name="layers" size={16} />
-          <span>Latest DHT discoveries ({latest.length}/100)</span>
+          <span>Latest DHT discoveries</span>
         </h2>
+        <span class="mono">{latest.length} / 100</span>
       </div>
 
-      <div class="well">
+      <div class="panel-body discoveries-body">
         <div class="table-scroll">
-          <table class="tracker-table">
+          <table class="tracker-table discoveries">
             <thead>
               <tr>
                 <th class="hide-sm" style="width: 112px">Category</th>
@@ -534,22 +508,23 @@
                         {modern ? sceneBadge(item.category_id, item.category).short : sceneBadge(item.category_id, item.category).label}
                       </span>
                     </td>
-                    <td style="min-width: 220px">
+                    <td>
                       <a
                         href={`/torrents/${item.id}`}
                         class="dht-link"
                         onclick={(e) => {
+                          if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
                           e.preventDefault();
                           navigate(`/torrents/${item.id}`);
                         }}
                       >
                         {item.name}
                       </a>
-                      <span class="mono muted" style="font-size: 11px; margin-left: 8px">
+                      <span class="hash mono muted hide-sm">
                         {item.magnet_hash.slice(0, 8)}
                       </span>
                     </td>
-                    <td class="right mono" style="font-size: 12px; white-space: nowrap">
+                    <td class="right mono" style="font-size: 13px; white-space: nowrap">
                       {formatBytes(item.size_in_bytes)}
                     </td>
                     <td class="right hide-sm">
@@ -559,7 +534,8 @@
                     <td class="right">
                       <button
                         type="button"
-                        class="btn btn-sm btn-icon"
+                        class="btn btn-icon copy-button"
+                        aria-label={`Copy magnet URI for ${item.name}`}
                         title="Copy magnet URI"
                         onclick={(e) => copyMagnet(item, e)}
                       >
@@ -579,9 +555,13 @@
 
 <style>
   .dht-page {
+    container: dht-deck / inline-size;
     display: flex;
     flex-direction: column;
     gap: var(--sp-4);
+    min-width: 0;
+    font-size: 13px;
+    font-weight: 500;
   }
 
   .page-head {
@@ -592,41 +572,63 @@
     flex-wrap: wrap;
   }
 
-  .stream-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--sp-2);
-    height: 28px;
-    padding: 0 var(--sp-3);
-    background: var(--bg-plate);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    font-size: 12px;
-    color: var(--text-secondary);
+  .stream-note {
+    align-self: center;
+    font-weight: 600;
+    color: var(--amber-text);
   }
 
+  .unavailable,
   .power-row {
-    display: inline-flex;
+    display: flex;
     align-items: center;
-    gap: var(--sp-3);
+    flex-wrap: wrap;
+    gap: 4px var(--sp-3);
+  }
+
+  .section-title,
+  .dht-page .btn,
+  .dht-page .alert,
+  .dht-page .hazard-box-body {
+    font-size: 13px;
+  }
+
+  :global(:is([data-theme='metalheart'], [data-theme='aluminum'])) .section-title,
+  :global(:is([data-theme='metalheart'], [data-theme='aluminum'])) .discoveries thead th {
+    font-size: 13px;
+  }
+
+  .power-row .btn-danger {
+    color: var(--text-primary);
+  }
+
+  .power-row .btn-danger:hover:not(:disabled) {
+    color: white;
+  }
+
+  :global(:is([data-theme='metalheart'], [data-theme='aluminum'])) .power-row .btn-danger:not(:hover) {
+    color: #ffcfbf;
   }
 
   .preset-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
-    gap: var(--sp-3);
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 142px), 1fr));
+    gap: var(--sp-2);
   }
 
   .preset-card {
+    position: relative;
     text-align: left;
-    padding: 0;
+    padding: 7px 10px;
     background: var(--bg-well);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
-    overflow: hidden;
     cursor: pointer;
-    display: flex;
-    flex-direction: column;
+    display: grid;
+    align-content: center;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: var(--sp-2);
+    min-height: 52px;
     transition: border-color var(--dur-fast) var(--ease),
       background-color var(--dur-fast) var(--ease);
   }
@@ -637,53 +639,54 @@
   }
 
   .preset-card:disabled {
-    cursor: not-allowed;
-    opacity: 0.72;
+    cursor: default;
   }
 
   .preset-card.selected {
     border-color: var(--accent);
     background: var(--bg-well-active);
+    box-shadow: inset 0 -2px var(--accent);
+  }
+
+  .preset-card.editing:not(.selected) {
+    border-color: var(--accent-border);
+  }
+
+  .preset-card.max-card::before {
+    content: '';
+    position: absolute;
+    inset: 0 0 auto;
+    height: 3px;
+    background: repeating-linear-gradient(-45deg, var(--hazard-a) 0 5px, var(--hazard-b) 5px 10px);
   }
 
   .preset-card.max-card.selected {
-    border-color: rgba(201, 152, 30, 0.85);
-  }
-
-  .preset-body {
-    padding: var(--sp-3);
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-
-  .preset-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--sp-2);
+    border-color: var(--amber);
+    box-shadow: inset 0 -2px var(--amber);
   }
 
   .preset-name {
-    font-size: 13px;
-    font-weight: 500;
+    font-weight: 600;
     color: var(--text-primary);
   }
 
   .preset-nums {
-    font-size: 12px;
+    grid-column: 1 / -1;
+    color: var(--text-secondary);
+    font-weight: 600;
+  }
+
+  .selected .preset-nums {
     color: var(--accent-strong);
   }
 
-  .preset-sub {
-    font-size: 11px;
+  .preset-risk {
+    grid-area: 1 / 2;
+    color: var(--amber-text);
   }
 
-  .preset-note {
-    font-size: 11px;
-    color: var(--text-secondary);
-    margin-top: 2px;
-    line-height: 1.35;
+  .hazard-box {
+    margin-top: var(--sp-3);
   }
 
   .custom-bar {
@@ -696,16 +699,37 @@
     border-top: 1px solid var(--border-subtle);
   }
 
-  .gauge-wrap {
+  .custom-bar .field {
+    flex: 0 1 170px;
+  }
+
+  .monitor-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(296px, 0.38fr);
+    gap: var(--sp-4);
+  }
+
+  .monitor-grid .panel {
+    min-width: 0;
+  }
+
+  .gauge-head {
     display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding-top: var(--sp-4);
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    margin-bottom: 6px;
+    font-weight: 600;
+  }
+
+  .gauge-head strong {
+    font-size: 18px;
+    line-height: 1.1;
   }
 
   .gauge-track {
     position: relative;
-    height: 18px;
+    height: 12px;
     background: var(--bg-well);
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-sm);
@@ -713,10 +737,8 @@
   }
 
   .gauge-fill {
-    width: 100%;
     height: 100%;
-    transform-origin: left center;
-    transition: transform var(--dur-med) var(--ease), background-color var(--dur-med) var(--ease);
+    transition: width var(--dur-med) var(--ease), background-color var(--dur-med) var(--ease);
     border-radius: 1px;
   }
 
@@ -725,7 +747,7 @@
   }
 
   .gauge-warn {
-    background: var(--warn);
+    background: var(--amber);
   }
 
   .gauge-danger {
@@ -734,35 +756,95 @@
 
   .gauge-marker {
     position: absolute;
-    top: -4px;
-    bottom: -4px;
+    top: -2px;
+    bottom: -2px;
     width: 2px;
-    background: var(--warn);
-  }
-
-  .marker-label {
-    position: absolute;
-    top: -18px;
-    left: 50%;
-    transform: translateX(-50%);
-    font-size: 10px;
-    color: var(--warn);
-    white-space: nowrap;
+    background: var(--amber);
   }
 
   .gauge-axis {
     display: flex;
     justify-content: space-between;
-    font-size: 11px;
+    font-size: 13px;
+    font-weight: 600;
+    margin-top: 3px;
+  }
+
+  .threshold {
+    color: var(--amber-text);
+    font-weight: 600;
+    margin: 4px 0 0;
+  }
+
+  .stats-list {
+    margin: var(--sp-2) 0 0;
+    border-top: 1px solid var(--border);
+  }
+
+  .stats-list div {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: var(--sp-2);
+    padding-block: clamp(4px, 0.65cqw, 9px);
+  }
+
+  .stats-list div + div {
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .stats-list dt {
+    color: var(--text-secondary);
+  }
+
+  .stats-list dd {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    text-align: right;
+  }
+
+  .discoveries,
+  .discoveries thead th,
+  .discoveries .scene-badge {
+    font-size: 13px;
+  }
+
+  .discoveries-body > .table-scroll {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-well);
+    box-shadow: var(--well-shadow);
   }
 
   .dht-link {
     color: var(--text-primary);
-    font-weight: 500;
-    word-break: break-word;
+    font-size: 14px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
   }
 
   .dht-link:hover {
     color: var(--accent-strong);
+  }
+
+  .hash {
+    margin-left: 8px;
+  }
+
+  @container dht-deck (max-width: 740px) {
+    .monitor-grid { grid-template-columns: minmax(0, 1fr); }
+  }
+
+  @container dht-deck (max-width: 540px) {
+    .preset-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .preset-card:last-child:nth-child(odd) { grid-column: 1 / -1; }
+    .discoveries th, .discoveries td { padding-inline: 7px; }
+    .copy-button { width: 36px; height: 36px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .gauge-fill { transition: none; }
   }
 </style>

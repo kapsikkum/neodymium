@@ -92,7 +92,7 @@
       <BrandMark size={48} />
       <div>
         <div class="display" style="font-size: 17px; font-weight: 700; letter-spacing: 0.03em">INITIAL SETUP</div>
-        <div style="font-size: 12px; opacity: 0.8">Create the first administrator account</div>
+        <div class="auth-subtitle">Create the first administrator account</div>
       </div>
     </div>
 
@@ -234,8 +234,8 @@
   }
 
   .prowlarr-title {
-    font-size: 12px;
-    font-weight: 500;
+    font-size: 13px;
+    font-weight: 600;
     color: var(--text-secondary);
   }
 

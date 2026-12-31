@@ -154,7 +154,7 @@
   <div class="hero-right">
     <div class="hero-stats-well mono" aria-label="Indexer telemetry summary">
       <span class="stat-seg">
-        <span class="stat-k">INDEXED:</span>
+        <span class="stat-k">NON-DHT:</span>
         <span class="stat-v">{formatNumber(nonDhtCount)}</span>
       </span>
       <span class="stat-pipe">|</span>
@@ -174,13 +174,12 @@
       </span>
       <span class="stat-pipe">|</span>
       <span class="stat-seg">
-        <span class="stat-k">SOURCES:</span>
+        <span class="stat-k">SITES:</span>
         <span class="stat-v">{enabledSources}/{totalSources}</span>
       </span>
       <span class="stat-pipe">|</span>
       {#if authenticated && username}
         <span class="stat-user">
-          <span class="led ok"></span>
           <span class="stat-v">{username}</span>
           <button type="button" class="hero-auth-link" onclick={onLogout}>[LOGOUT]</button>
         </span>
@@ -262,9 +261,10 @@
   }
 
   .hero-sub {
-    font-size: 9.5px;
+    font-size: 12.5px;
+    font-weight: 700;
     letter-spacing: 0.08em;
-    color: #b7d2f2;
+    color: #cfe4fb;
     line-height: 1.25;
     margin-top: 2px;
     white-space: nowrap;
@@ -309,8 +309,8 @@
     position: relative;
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    padding: 6px 10px;
+    gap: 9px;
+    padding: 7px 12px;
     background: var(--hero-stats-bg);
     border: 1px solid var(--hero-stats-border);
     border-radius: 1px;
@@ -318,7 +318,8 @@
       inset 0 1px 3px rgba(0, 0, 0, 0.72),
       0 1px 0 rgba(255, 255, 255, 0.45);
     color: #dfe6f0;
-    font-size: 10.5px;
+    font-size: 12.5px;
+    font-weight: 700;
     letter-spacing: 0.03em;
     white-space: nowrap;
   }
@@ -330,7 +331,7 @@
   }
 
   .stat-k {
-    color: #8c98aa;
+    color: #a3b2c5;
   }
 
   .stat-v {
@@ -339,7 +340,7 @@
   }
 
   .stat-pipe {
-    color: #465264;
+    color: #8999ae;
   }
 
   .stat-user {
@@ -351,12 +352,18 @@
   .hero-auth-link {
     border: 0;
     background: transparent;
-    padding: 0;
-    color: #6ab4ff;
+    padding: 2px;
+    color: #7db8ff;
     font-family: var(--font-mono);
-    font-size: 10.5px;
+    font-size: 12.5px;
+    font-weight: 700;
     letter-spacing: 0.03em;
+    white-space: nowrap;
     cursor: pointer;
+  }
+
+  .hero-auth-link:focus-visible {
+    outline-offset: -2px;
   }
 
   .hero-auth-link:hover {
@@ -383,11 +390,25 @@
       padding: 6px 10px;
       clip-path: none;
       justify-content: flex-start;
-      overflow-x: auto;
+      overflow: visible;
     }
 
     .hero-right::before {
       display: none;
+    }
+
+    .hero-stats-well {
+      flex-wrap: wrap;
+      white-space: normal;
+      row-gap: 5px;
+      max-width: 100%;
+    }
+
+    .hero-sub {
+      white-space: normal;
+      overflow: visible;
+      text-overflow: clip;
+      font-size: 12.5px;
     }
   }
 </style>

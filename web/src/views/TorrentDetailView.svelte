@@ -45,6 +45,26 @@
   let editLeechers = $state('');
   let savingEdit = $state(false);
 
+  const returnToRaw =
+    typeof window !== 'undefined'
+      ? (window.history.state as { returnTo?: unknown } | null)?.returnTo
+      : null;
+  const backTo =
+    typeof returnToRaw === 'string' &&
+    returnToRaw.startsWith('/') &&
+    !returnToRaw.startsWith('//')
+      ? returnToRaw
+      : '/';
+  const backLabel = backTo.startsWith('/fresh') ? 'Back to Fresh' : 'Back to Browse';
+
+  function goBack() {
+    if (typeof returnToRaw === 'string' && returnToRaw.startsWith('/')) {
+      window.history.back();
+    } else {
+      navigate(backTo);
+    }
+  }
+
   const safeMagnet = $derived(sanitizeMagnetUrl(torrent?.magnet_url));
   const safeCanonical = $derived(sanitizeExternalUrl(torrent?.canonical_url));
   const modern = $derived(isModernTheme(themeState.current));
@@ -148,6 +168,11 @@
     }
   }
 
+  function cancelEdit() {
+    if (torrent) syncEditForm(torrent);
+    editOpen = false;
+  }
+
   function toggleFileSort(col: 'path' | 'size') {
     if (fileSort === col) {
       fileDir = fileDir === 'asc' ? 'desc' : 'asc';
@@ -167,12 +192,12 @@
 
 <div class="detail-page">
   <div class="back-row">
-    <button type="button" class="btn btn-sm" onclick={() => navigate('/')}>
+    <button type="button" class="btn btn-sm" onclick={goBack}>
       <Icon name="arrow-left" size={14} />
-      <span>Back to Index</span>
+      <span>{backLabel}</span>
     </button>
     {#if torrent}
-      <span class="mono muted" style="font-size: 12px">ID #{torrent.id}</span>
+      <span class="mono muted" style="font-size: 13px; font-weight: 600">ID #{torrent.id}</span>
     {/if}
   </div>
 
@@ -190,7 +215,6 @@
           <Icon name="layers" size={14} />
           <span>RELEASE DOSSIER // ID #{torrent.id}</span>
         </h2>
-        <span class="mono muted" style="font-size: 11px">{torrent.source_slug.toUpperCase()}</span>
       </div>
       <div class="dossier-inner">
       <div class="dossier-head">
@@ -221,19 +245,10 @@
             <span>{refreshing ? 'Refreshing' : 'Refresh Swarm & Metadata'}</span>
           </button>
 
-          <button
-            type="button"
-            class="btn btn-primary"
-            onclick={() => copyValue('Magnet URI', torrent!.magnet_url)}
-          >
-            <Icon name={copiedField === 'Magnet URI' ? 'check' : 'copy'} size={14} />
-            <span>Copy Magnet</span>
-          </button>
-
           {#if safeMagnet}
             <a class="btn" href={safeMagnet}>
               <Icon name="magnet" size={14} />
-              <span>Open</span>
+              <span>Open magnet</span>
             </a>
           {/if}
 
@@ -255,12 +270,13 @@
 
         <div class="stat-card">
           <span class="stat-label">Swarm</span>
-          <div style="padding-top: 4px">
+          <div
+            style="padding-top: 4px"
+            role="img"
+            aria-label="{torrent.seeders ?? 'unknown'} seeders, {torrent.leechers ?? 'unknown'} leechers"
+          >
             <SwarmBar seeders={torrent.seeders} leechers={torrent.leechers} />
           </div>
-          <span class="stat-sub">
-            {torrent.seeders ?? '—'} seed / {torrent.leechers ?? '—'} leech
-          </span>
         </div>
 
         <div class="stat-card">
@@ -290,6 +306,7 @@
             type="button"
             class="btn btn-sm btn-icon"
             title="Copy info hash"
+            aria-label="Copy info hash"
             onclick={() => copyValue('Info hash', torrent!.magnet_hash)}
           >
             <Icon name={copiedField === 'Info hash' ? 'check' : 'copy'} size={14} />
@@ -303,6 +320,7 @@
             type="button"
             class="btn btn-sm btn-icon"
             title="Copy magnet URI"
+            aria-label="Copy magnet URI"
             onclick={() => copyValue('Magnet URI', torrent!.magnet_url)}
           >
             <Icon name={copiedField === 'Magnet URI' ? 'check' : 'copy'} size={14} />
@@ -366,7 +384,7 @@
             </div>
 
             <div class="edit-actions">
-              <button type="button" class="btn" onclick={() => (editOpen = false)}>Cancel</button>
+              <button type="button" class="btn" onclick={cancelEdit}>Cancel</button>
               <button type="submit" class="btn btn-primary" disabled={savingEdit}>
                 {savingEdit ? 'Saving' : 'Save changes'}
               </button>
@@ -477,9 +495,9 @@
               {:else}
                 {#each sortedEvents as ev, i (ev.ts + ':' + ev.kind + ':' + i)}
                   <tr>
-                    <td class="mono muted" style="font-size: 12px">{formatRfc3339(ev.ts)}</td>
+                    <td class="mono muted" style="font-size: 13px">{formatRfc3339(ev.ts)}</td>
                     <td><span class="tag mono">{ev.kind}</span></td>
-                    <td style="font-size: 12px">{ev.detail}</td>
+                    <td style="font-size: 13px">{ev.detail}</td>
                   </tr>
                 {/each}
               {/if}
@@ -568,7 +586,8 @@
   }
 
   .hash-label {
-    font-size: 12px;
+    font-size: 13px;
+    font-weight: 600;
     color: var(--text-muted);
     width: 84px;
     flex-shrink: 0;

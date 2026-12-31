@@ -1293,8 +1293,8 @@ async fn dht_status_settings_and_sse_stream() {
     assert_eq!(updated["stats"]["running"], true);
     assert_eq!(updated["stats"]["preset"], "gentle");
 
-    // Disable DHT before reading SSE stream snapshot.
-    let (status, _, _) = app
+    // Disable DHT before reading SSE stream snapshot, retaining the active preset for re-enable.
+    let (status, _, body) = app
         .send(
             Request::builder()
                 .method(Method::PUT)
@@ -1302,11 +1302,16 @@ async fn dht_status_settings_and_sse_stream() {
                 .header(COOKIE, &cookie)
                 .header("x-csrf-token", &csrf)
                 .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"enabled":false,"preset":"off"}"#))
+                .body(Body::from(r#"{"enabled":false,"preset":"gentle"}"#))
                 .unwrap(),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
+    let disabled: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(disabled["settings"]["enabled"], false);
+    assert_eq!(disabled["settings"]["preset"], "gentle");
+    assert_eq!(disabled["stats"]["running"], false);
+    assert_eq!(disabled["stats"]["preset"], "off");
 
     // Check first SSE frame from /api/v1/events/dht without hanging indefinitely.
     let resp = app

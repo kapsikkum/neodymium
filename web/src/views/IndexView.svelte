@@ -20,7 +20,8 @@
   import { pushToast } from '../lib/toast.svelte';
   import type {
     CategoryNodeDto,
-    DhtStatsSnapshot,
+    FreshCounts,
+    FreshWindow,
     MetaResponse,
     SearchEvent,
     SourceStatus,
@@ -30,10 +31,11 @@
 
   interface Props {
     meta: MetaResponse | null;
-    dhtStats?: DhtStatsSnapshot | null;
+    mode?: 'browse' | 'fresh';
   }
 
-  let { meta, dhtStats = null }: Props = $props();
+  let { meta, mode = 'browse' }: Props = $props();
+  const isFreshMode = $derived(mode === 'fresh');
 
   const modern = $derived(isModernTheme(themeState.current));
 
@@ -42,10 +44,14 @@
   function readParams(search: string) {
     const p = new URLSearchParams(search);
     const sourcesRaw = p.get('sources') || '';
-    const sources = sourcesRaw
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const sources = [
+      ...new Set(
+        sourcesRaw
+          .split(',')
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean),
+      ),
+    ];
     const sortRaw = p.get('sort') || 'relevance';
     const sort: SortCol =
       sortRaw === 'seeders' || sortRaw === 'size' || sortRaw === 'age' || sortRaw === 'relevance'
@@ -57,7 +63,6 @@
       q: p.get('q') || '',
       category: p.get('category') || '',
       sources,
-      includeDht: p.get('include_dht') === 'true' || p.get('include_dht') === '1',
       namesOnly: p.get('in') === 'name',
       minSize: p.get('min_size') || '',
       maxSize: p.get('max_size') || '',
@@ -71,13 +76,38 @@
     };
   }
 
+  const FRESH_WINDOWS: FreshWindow[] = ['1h', '6h', '24h', '7d'];
+  const FRESH_WINDOW_LABELS: Record<FreshWindow, string> = {
+    '1h': 'last hour',
+    '6h': 'last 6 hours',
+    '24h': 'last 24 hours',
+    '7d': 'last 7 days',
+  };
+
+  function readFreshParams(search: string) {
+    const p = new URLSearchParams(search);
+    const raw = p.get('fresh') || '24h';
+    const fresh: FreshWindow = (FRESH_WINDOWS as string[]).includes(raw)
+      ? (raw as FreshWindow)
+      : '24h';
+    return {
+      fresh,
+      category: p.get('category') || '',
+      page: Math.max(1, Number.parseInt(p.get('page') || '1', 10) || 1),
+    };
+  }
+
   const initSearch = router.search;
   const init = readParams(initSearch);
+  const initFresh = readFreshParams(initSearch);
+  // svelte-ignore state_referenced_locally -- App keys IndexView by route, so mode is fixed per mount.
+  const freshInit = mode === 'fresh';
 
   let q = $state(init.q);
-  let category = $state(init.category);
+  let category = $state(freshInit ? initFresh.category : init.category);
   let selectedSources = $state<string[]>(init.sources);
-  let includeDht = $state(init.includeDht);
+  let freshWindow = $state<FreshWindow>(initFresh.fresh);
+  let freshCounts = $state<FreshCounts | null>(null);
   let namesOnly = $state(init.namesOnly);
   let minSize = $state(init.minSize);
   let maxSize = $state(init.maxSize);
@@ -87,7 +117,7 @@
   let maxAge = $state(init.maxAge);
   let sort = $state<SortCol>(init.sort);
   let dir = $state<'asc' | 'desc'>(init.dir);
-  let page = $state(init.page);
+  let page = $state(freshInit ? initFresh.page : init.page);
   const limit = 50;
 
   let refineOpen = $state(
@@ -117,6 +147,10 @@
   let eventSource: EventSource | null = null;
   let requeryTimer: number | null = null;
   let fetchAbort: AbortController | null = null;
+  // Keep background reads on the last submitted request, not the form's live bindings.
+  let submittedParams: URLSearchParams | null = null;
+  let lastTorrentsRead = 0;
+  let streamRequeryPending = false;
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let mounted = false;
 
@@ -124,7 +158,6 @@
   const activeFilterCount = $derived(
     (category ? 1 : 0) +
       selectedSources.length +
-      (includeDht ? 1 : 0) +
       (namesOnly ? 1 : 0) +
       (minSize ? 1 : 0) +
       (maxSize ? 1 : 0) +
@@ -145,22 +178,65 @@
     return null;
   });
 
-  const enabledSourceCount = $derived(
-    meta ? meta.sources.filter((s) => s.enabled && s.slug !== 'dht').length : 0,
-  );
-  const totalSourceCount = $derived(
-    meta ? meta.sources.filter((s) => s.slug !== 'dht').length : 0,
-  );
-  const indexedTotal = $derived(
-    includeDht ? (meta?.counts.total ?? 0) : (meta?.counts.non_dht ?? 0),
-  );
+  const indexedTotal = $derived(meta?.counts.total ?? 0);
+
+  // The crawler power setting never disables searches of previously indexed records.
+  function siteDisabled(source: MetaResponse['sources'][number]) {
+    return source.slug !== 'dht' && !source.enabled;
+  }
+
+  function freshCountFor(id: number): number {
+    return freshCounts?.categories[String(id)] ?? 0;
+  }
+
+  const freshTotal = $derived(freshCounts?.total ?? (category ? 0 : total));
+
+  const rankedFreshRoots = $derived.by(() => {
+    if (!meta) return [];
+    return meta.categories
+      .map((cat) => ({ cat, count: freshCountFor(cat.id) }))
+      .filter(
+        ({ cat, count }) =>
+          count > 0 || category === String(cat.id) || selectedRootCat?.id === cat.id,
+      )
+      .sort((a, b) => b.count - a.count || a.cat.name.localeCompare(b.cat.name));
+  });
+
+  const rankedFreshChildren = $derived.by(() => {
+    if (!selectedRootCat) return [];
+    return selectedRootCat.children
+      .map((child) => ({ child, count: freshCountFor(child.id) }))
+      .filter(({ child, count }) => count > 0 || category === String(child.id))
+      .sort((a, b) => b.count - a.count || a.child.name.localeCompare(b.child.name));
+  });
+
+  const largerFreshWindow = $derived.by((): FreshWindow | null => {
+    const idx = FRESH_WINDOWS.indexOf(freshWindow);
+    return idx >= 0 && idx < FRESH_WINDOWS.length - 1 ? FRESH_WINDOWS[idx + 1] : null;
+  });
+
+  const freshSelectedLabel = $derived.by((): string | null => {
+    if (!category || !meta) return null;
+    const catId = Number(category);
+    for (const node of meta.categories) {
+      if (node.id === catId) return node.name;
+      const child = node.children.find((c) => c.id === catId);
+      if (child) return child.name.split('/')[1]?.trim() || child.name;
+    }
+    return null;
+  });
 
   function buildSearchParams(): URLSearchParams {
     const p = new URLSearchParams();
+    if (mode === 'fresh') {
+      if (freshWindow !== '24h') p.set('fresh', freshWindow);
+      if (category) p.set('category', category);
+      if (page > 1) p.set('page', String(page));
+      return p;
+    }
     if (q.trim()) p.set('q', q.trim());
     if (category) p.set('category', category);
     if (selectedSources.length > 0) p.set('sources', selectedSources.join(','));
-    if (includeDht) p.set('include_dht', 'true');
     if (namesOnly) p.set('in', 'name');
     if (minSize.trim()) p.set('min_size', minSize.trim());
     if (maxSize.trim()) p.set('max_size', maxSize.trim());
@@ -183,11 +259,34 @@
   }
 
   function scheduleRequery() {
-    if (requeryTimer !== null) return;
+    if (requeryTimer !== null || document.hidden) return;
     requeryTimer = window.setTimeout(() => {
       requeryTimer = null;
-      void fetchTorrents(false);
+      streamRequeryPending = true;
+      requerySearchResults();
     }, 260);
+  }
+
+  function requerySearchResults() {
+    if (!streamRequeryPending || fetchAbort) return;
+    streamRequeryPending = false;
+    void fetchTorrents(false, true);
+  }
+
+  export function refreshLocal(minGap: number) {
+    if (!sseActive && requeryTimer === null && Date.now() - lastTorrentsRead >= minGap) {
+      void fetchTorrents(false, true);
+    }
+  }
+
+  export function cancelLocalRefresh() {
+    if (requeryTimer !== null) window.clearTimeout(requeryTimer);
+    requeryTimer = null;
+    streamRequeryPending = false;
+    if (!loading && fetchAbort) {
+      fetchAbort.abort();
+      fetchAbort = null;
+    }
   }
 
   function startSearchStream(queryStr: string) {
@@ -274,35 +373,59 @@
     }
   }
 
-  async function fetchTorrents(allowStartSse: boolean) {
-    if (fetchAbort) {
-      fetchAbort.abort();
+  async function fetchTorrents(allowStartSse: boolean, background = false) {
+    let params: URLSearchParams;
+    if (background) {
+      if (document.hidden || fetchAbort || !submittedParams || router.search !== lastWrittenSearch) {
+        return;
+      }
+      params = new URLSearchParams(submittedParams);
+    } else {
+      fetchAbort?.abort();
+      params = buildSearchParams();
     }
     const ctrl = new AbortController();
     fetchAbort = ctrl;
 
-    const params = buildSearchParams();
-    const qs = params.toString();
-    lastWrittenSearch = qs ? `?${qs}` : '';
-    replaceSearch(qs);
+    if (!background) {
+      const qs = params.toString();
+      lastWrittenSearch = qs ? `?${qs}` : '';
+      replaceSearch(qs);
+      if (mode === 'fresh') params.set('fresh', freshWindow);
+      params.set('include_dht', 'true');
+      loading = true;
+      error = null;
+    }
     params.set('limit', String(limit));
-
-    loading = true;
-    error = null;
+    if (!background) submittedParams = params;
+    lastTorrentsRead = Date.now();
 
     try {
       const res = await apiFetch<TorrentsListResponse>(`/api/v1/torrents?${params.toString()}`, {
         signal: ctrl.signal,
+        skipAuthRedirect: background,
       });
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || (background && (document.hidden || router.search !== lastWrittenSearch))) {
+        return;
+      }
+      const activeId = background ? items[activeIndex]?.id : undefined;
       items = res.items;
       total = res.total;
-      if (activeIndex >= items.length) {
+      if (mode === 'fresh') freshCounts = res.fresh_counts ?? null;
+      if (background) {
+        activeIndex = activeId === undefined ? -1 : items.findIndex((item) => item.id === activeId);
+        error = null;
+      } else if (activeIndex >= items.length) {
         activeIndex = items.length > 0 ? 0 : -1;
       }
 
-      if (allowStartSse) {
-        const trimmed = q.trim();
+      if (background) return;
+      if (mode === 'fresh') {
+        closeSse();
+        sourceStatuses = [];
+        lastSseKey = '';
+      } else if (allowStartSse) {
+        const trimmed = params.get('q') ?? '';
         if (res.remote_terms.length > 0 && trimmed) {
           if (trimmed !== lastSseKey || !sseActive) {
             startSearchStream(trimmed);
@@ -314,11 +437,13 @@
         }
       }
     } catch (err) {
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || background) return;
       error = err instanceof ApiError ? err.message : 'Failed to load torrents';
     } finally {
-      if (!ctrl.signal.aborted) {
-        loading = false;
+      if (fetchAbort === ctrl) {
+        fetchAbort = null;
+        if (!background) loading = false;
+        requerySearchResults();
       }
     }
   }
@@ -341,10 +466,11 @@
   }
 
   function toggleSource(slug: string) {
-    if (selectedSources.includes(slug)) {
-      selectedSources = selectedSources.filter((s) => s !== slug);
+    const normalized = slug.toLowerCase();
+    if (selectedSources.includes(normalized)) {
+      selectedSources = selectedSources.filter((s) => s !== normalized);
     } else {
-      selectedSources = [...selectedSources, slug];
+      selectedSources = [...selectedSources, normalized];
     }
     page = 1;
     void fetchTorrents(false);
@@ -362,10 +488,32 @@
     void fetchTorrents(false);
   }
 
+  function setNamesOnly(next: boolean) {
+    namesOnly = next;
+    page = 1;
+    void fetchTorrents(false);
+  }
+
+  function selectCategoryExact(nextCat: string) {
+    category = nextCat;
+    page = 1;
+    void fetchTorrents(false);
+  }
+
+  function clearQuery() {
+    q = '';
+    page = 1;
+    activeIndex = -1;
+    closeSse();
+    sourceStatuses = [];
+    lastSseKey = '';
+    void fetchTorrents(false);
+    searchInputEl?.focus();
+  }
+
   function resetFilters() {
     category = '';
     selectedSources = [];
-    includeDht = false;
     namesOnly = false;
     minSize = '';
     maxSize = '';
@@ -375,6 +523,44 @@
     maxAge = '';
     page = 1;
     void fetchTorrents(false);
+  }
+
+  function setFreshWindow(next: FreshWindow) {
+    if (next === freshWindow) return;
+    freshWindow = next;
+    page = 1;
+    activeIndex = -1;
+    void fetchTorrents(false);
+  }
+
+  function setFreshCategory(nextCat: string) {
+    category = nextCat;
+    page = 1;
+    activeIndex = -1;
+    void fetchTorrents(false);
+  }
+
+  function toggleFreshRoot(catId: number) {
+    const idStr = String(catId);
+    setFreshCategory(category === idStr ? '' : idStr);
+  }
+
+  function selectFreshChild(childId: number, rootId: number) {
+    setFreshCategory(category === String(childId) ? String(rootId) : String(childId));
+  }
+
+  function refreshFresh() {
+    void fetchTorrents(false);
+  }
+
+  function expandFreshWindow() {
+    if (largerFreshWindow) setFreshWindow(largerFreshWindow);
+  }
+
+  function openTorrent(id: number) {
+    navigate(`/torrents/${id}`, {
+      state: { returnTo: window.location.pathname + window.location.search },
+    });
   }
 
   function changeSort(col: SortCol) {
@@ -417,14 +603,21 @@
     const isTyping =
       tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable;
 
-    if (e.key === '/' && !isTyping && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    if (e.key === '/' && searchInputEl && !isTyping && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       searchInputEl?.focus();
       searchInputEl?.select();
       return;
     }
 
+    if (e.key === 'Escape' && target === searchInputEl) {
+      e.preventDefault();
+      clearQuery();
+      return;
+    }
+
     if (isTyping || e.metaKey || e.ctrlKey || e.altKey || items.length === 0) return;
+    if (e.key === 'Enter' && target?.closest('button, a')) return;
 
     if (e.key === 'j') {
       e.preventDefault();
@@ -434,27 +627,28 @@
       activeIndex = activeIndex > 0 ? activeIndex - 1 : items.length - 1;
     } else if (e.key === 'Enter' && activeIndex >= 0 && items[activeIndex]) {
       e.preventDefault();
-      navigate(`/torrents/${items[activeIndex].id}`);
+      openTorrent(items[activeIndex].id);
     } else if (e.key === 'c' && activeIndex >= 0 && items[activeIndex]) {
       e.preventDefault();
       void copyMagnet(items[activeIndex]);
     }
   }
 
-  function ledClassForStatus(status: SourceStatus['status']): string {
-    if (status === 'done') return 'ok';
-    if (status === 'cached') return 'cached';
-    if (status === 'fetching') return 'fetching';
-    if (status === 'queued') return 'queued';
-    return 'error';
-  }
-
   function applySearchString(searchStr: string) {
+    if (mode === 'fresh') {
+      const nextFresh = readFreshParams(searchStr);
+      freshWindow = nextFresh.fresh;
+      category = nextFresh.category;
+      page = nextFresh.page;
+      activeIndex = -1;
+      lastWrittenSearch = searchStr;
+      void fetchTorrents(false);
+      return;
+    }
     const next = readParams(searchStr);
     q = next.q;
     category = next.category;
     selectedSources = next.sources;
-    includeDht = next.includeDht;
     namesOnly = next.namesOnly;
     minSize = next.minSize;
     maxSize = next.maxSize;
@@ -490,9 +684,162 @@
   onDestroy(() => {
     closeSse();
     if (fetchAbort) fetchAbort.abort();
+    fetchAbort = null;
     if (requeryTimer !== null) window.clearTimeout(requeryTimer);
   });
 </script>
+
+{#snippet freshPanelModern()}
+  <section class="fresh-panel-modern" aria-label="Fresh releases">
+    <div class="fresh-modern-head">
+      <h2 class="fresh-title">Fresh releases</h2>
+      <div class="fresh-windows" role="group" aria-label="Time window">
+        {#each FRESH_WINDOWS as w (w)}
+          <button
+            type="button"
+            class={['fresh-win-btn', freshWindow === w && 'active']}
+            aria-pressed={freshWindow === w}
+            onclick={() => setFreshWindow(w)}
+          >
+            {w}
+          </button>
+        {/each}
+      </div>
+      <button type="button" class="btn btn-sm" disabled={loading} onclick={refreshFresh}>
+        <Icon name="refresh" size={13} />
+        <span>Refresh</span>
+      </button>
+    </div>
+
+    <div class="fresh-cats" role="group" aria-label="Categories">
+      <button
+        type="button"
+        class={['fresh-chip', !category && 'active']}
+        aria-pressed={!category}
+        onclick={() => setFreshCategory('')}
+      >
+        <span>All</span>
+        <span class="fresh-count mono">{formatNumber(freshTotal)}</span>
+      </button>
+      {#each rankedFreshRoots as entry (entry.cat.id)}
+        <button
+          type="button"
+          class={['fresh-chip', selectedRootCat?.id === entry.cat.id && 'active']}
+          aria-pressed={selectedRootCat?.id === entry.cat.id}
+          onclick={() => toggleFreshRoot(entry.cat.id)}
+        >
+          <span>{entry.cat.name}</span>
+          <span class="fresh-count mono">{formatNumber(entry.count)}</span>
+        </button>
+      {/each}
+    </div>
+
+    {#if selectedRootCat && rankedFreshChildren.length > 0}
+      <div class="fresh-subcats" role="group" aria-label="Subcategories">
+        <span class="fresh-sub-label">{selectedRootCat.name}</span>
+        <button
+          type="button"
+          class={['fresh-chip', category === String(selectedRootCat.id) && 'active']}
+          aria-pressed={category === String(selectedRootCat.id)}
+          onclick={() => setFreshCategory(String(selectedRootCat.id))}
+        >
+          <span>All</span>
+          <span class="fresh-count mono">{formatNumber(freshCountFor(selectedRootCat.id))}</span>
+        </button>
+        {#each rankedFreshChildren as entry (entry.child.id)}
+          <button
+            type="button"
+            class={['fresh-chip', category === String(entry.child.id) && 'active']}
+            aria-pressed={category === String(entry.child.id)}
+            onclick={() => selectFreshChild(entry.child.id, selectedRootCat.id)}
+          >
+            <span>{entry.child.name.split('/')[1]?.trim() || entry.child.name}</span>
+            <span class="fresh-count mono">{formatNumber(entry.count)}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+  </section>
+{/snippet}
+
+{#snippet freshPanelRetro()}
+  <section class="panel" aria-label="Fresh releases">
+    <div class="panel-bar">
+      <h2 class="panel-bar-title">
+        <span class="amber-sq" aria-hidden="true"></span>
+        <span>Fresh releases</span>
+      </h2>
+    </div>
+    <div class="retro-query-body fresh-retro-body">
+      <div class="fresh-retro-row mono">
+        <span class="field-label">Window</span>
+        {#each FRESH_WINDOWS as w (w)}
+          <button
+            type="button"
+            class={['rk-chip', freshWindow === w && 'active']}
+            aria-pressed={freshWindow === w}
+            onclick={() => setFreshWindow(w)}
+          >
+            <span>[{w.toUpperCase()}]</span>
+          </button>
+        {/each}
+        <button
+          type="button"
+          class="retro-bracket-btn mono"
+          disabled={loading}
+          onclick={refreshFresh}
+        >
+          [ REFRESH ]
+        </button>
+      </div>
+
+      <div class="retro-brackets mono" role="group" aria-label="Categories">
+        <span class="field-label">Categories</span>
+        <button
+          type="button"
+          class={['rk-chip', !category && 'active']}
+          aria-pressed={!category}
+          onclick={() => setFreshCategory('')}
+        >
+          <span>[ALL {formatNumber(freshTotal)}]</span>
+        </button>
+        {#each rankedFreshRoots as entry (entry.cat.id)}
+          <button
+            type="button"
+            class={['rk-chip', selectedRootCat?.id === entry.cat.id && 'active']}
+            aria-pressed={selectedRootCat?.id === entry.cat.id}
+            onclick={() => toggleFreshRoot(entry.cat.id)}
+          >
+            <span>[{entry.cat.name.toUpperCase()} {formatNumber(entry.count)}]</span>
+          </button>
+        {/each}
+      </div>
+
+      {#if selectedRootCat && rankedFreshChildren.length > 0}
+        <div class="retro-subcats mono" role="group" aria-label="Subcategories">
+          <button
+            type="button"
+            class={['rk-sub', category === String(selectedRootCat.id) && 'active']}
+            aria-pressed={category === String(selectedRootCat.id)}
+            onclick={() => setFreshCategory(String(selectedRootCat.id))}
+          >
+            <span>[ALL {selectedRootCat.name.toUpperCase()} {formatNumber(freshCountFor(selectedRootCat.id))}]</span>
+          </button>
+          {#each rankedFreshChildren as entry (entry.child.id)}
+            <button
+              type="button"
+              class={['rk-sub', category === String(entry.child.id) && 'active']}
+              aria-pressed={category === String(entry.child.id)}
+              onclick={() => selectFreshChild(entry.child.id, selectedRootCat.id)}
+            >
+              <span>[{(entry.child.name.split('/')[1]?.trim() || entry.child.name).toUpperCase()} {formatNumber(entry.count)}]</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  </section>
+{/snippet}
 
 {#snippet refineFields()}
   <div class="refine-panel">
@@ -588,12 +935,12 @@
     <div class="refine-toggles">
       {#if modern}
         <label class="checkbox-row">
-          <input type="checkbox" bind:checked={namesOnly} onchange={applyFilterChange} />
+          <input
+            type="checkbox"
+            checked={namesOnly}
+            onchange={(e) => setNamesOnly((e.currentTarget as HTMLInputElement).checked)}
+          />
           <span>Names only</span>
-        </label>
-        <label class="checkbox-row">
-          <input type="checkbox" bind:checked={includeDht} onchange={applyFilterChange} />
-          <span>Include DHT</span>
         </label>
       {/if}
       <button type="button" class="btn btn-sm btn-ghost" onclick={resetFilters}>
@@ -612,9 +959,9 @@
                 checked={selectedSources.includes(src.slug)}
                 onchange={() => toggleSource(src.slug)}
               />
-              <span>{src.name}</span>
-              {#if !src.enabled}
-                <span class="muted mono" style="font-size: 11px">off</span>
+              <span>{src.slug === 'dht' ? 'DHT' : src.name}</span>
+              {#if siteDisabled(src)}
+                <span class="muted mono" style="font-size: 12px">off</span>
               {/if}
             </label>
           {/each}
@@ -627,6 +974,9 @@
 {#if modern}
   <!-- ================= MODERN HIGH-DENSITY TRACKER VIEW ================= -->
   <div class="modern-index">
+    {#if isFreshMode}
+      {@render freshPanelModern()}
+    {:else}
     <form class="modern-search-bar" onsubmit={submitSearch}>
       <div class="modern-search-wrap">
         <span class="search-icon"><Icon name="search" size={15} /></span>
@@ -634,12 +984,16 @@
           bind:this={searchInputEl}
           class="input modern-search-input"
           type="search"
-          placeholder="Search torrents, infohashes, or tags..."
+          placeholder="Search torrents"
           aria-label="Search torrents"
           bind:value={q}
         />
         <span class="search-kbd hide-sm" title="Focus search"><kbd class="kbd">/</kbd></span>
       </div>
+
+      {#if q.trim()}
+        <button type="button" class="btn btn-ghost" onclick={clearQuery}>Clear</button>
+      {/if}
 
       <button type="submit" class="btn btn-primary" disabled={loading}>Search</button>
 
@@ -680,41 +1034,44 @@
       </div>
     {/if}
 
-    <!-- Inline live-source timing strip -->
+    <!-- Inline source timing strip -->
     <div class="modern-timing-strip mono" aria-live="polite">
       <div class="timing-left">
         {#if sourceStatuses.length > 0}
           {#each sourceStatuses as src (src.slug)}
-            <span class="timing-item" title={src.error ? src.error : `${src.name}: ${src.status}`}>
-              <span class="led {ledClassForStatus(src.status)}"></span>
-              <span class="timing-slug">{src.slug}</span>
+            <span
+              class="timing-item"
+              title={src.error ? src.error : `${src.name} (${src.slug}): ${src.status}`}
+            >
               {#if src.status === 'done' || src.status === 'cached'}
-                <span class="timing-val">+{src.indexed}</span>
+                <span>[{shortSourceCode(src.slug, src.name)} +{src.indexed}{src.status === 'cached' ? ' cached' : ''}]</span>
                 <span class="muted">{src.latency_ms}ms</span>
               {:else if src.status === 'error' || src.status === 'timed_out'}
-                <span class="src-err">{src.status === 'timed_out' ? 'timeout' : 'err'}</span>
+                <span class="src-err">[{shortSourceCode(src.slug, src.name)} {src.status === 'timed_out' ? 'timeout' : 'err'}]</span>
               {:else}
-                <span class="muted">{src.status}</span>
+                <span class="muted">[{shortSourceCode(src.slug, src.name)} {src.status}]</span>
               {/if}
             </span>
           {/each}
         {:else if meta}
-          {#each meta.sources.filter((s) => s.slug !== 'dht') as src (src.id)}
-            <span class="timing-item" title={`${src.name}: ${src.count} indexed`}>
-              <span class={['led', src.enabled ? 'ok' : 'off']}></span>
-              <span class="timing-slug">{src.slug}</span>
-              <span class="muted">{formatNumber(src.count)}</span>
+          {#each meta.sources as src (src.id)}
+            <span
+              class="timing-item"
+              title={`${src.name} (${src.slug}): ${src.count} indexed${siteDisabled(src) ? ' (disabled)' : ''}`}
+            >
+              <span class="timing-slug">{shortSourceCode(src.slug, src.name)}</span>
+              <span class="muted">{formatNumber(src.count)}{#if siteDisabled(src)} · off{/if}</span>
             </span>
           {/each}
         {/if}
       </div>
 
       <div class="timing-right">
-        <span class={['led', dhtStats?.running ? 'ok' : 'off']}></span>
-        <span class="timing-crawler">dht crawler</span>
+        <span class="timing-crawler">All sources</span>
         <span class="muted">{formatNumber(indexedTotal)} indexed</span>
       </div>
     </div>
+    {/if}
 
     {#if error}
       <div class="alert alert-error" role="alert">
@@ -731,53 +1088,69 @@
             <tr>
               <th style="width: 72px">CAT</th>
               <th>
-                <button
-                  type="button"
-                  class={['sort-btn', sort === 'relevance' && 'active']}
-                  onclick={() => changeSort('relevance')}
-                >
+                {#if isFreshMode}
                   <span>RELEASE</span>
-                  {#if sort === 'relevance'}
-                    <Icon name={dir === 'asc' ? 'chevron-up' : 'chevron-down'} size={11} />
-                  {/if}
-                </button>
+                {:else}
+                  <button
+                    type="button"
+                    class={['sort-btn', sort === 'relevance' && 'active']}
+                    onclick={() => changeSort('relevance')}
+                  >
+                    <span>RELEASE</span>
+                    {#if sort === 'relevance'}
+                      <Icon name={dir === 'asc' ? 'chevron-up' : 'chevron-down'} size={11} />
+                    {/if}
+                  </button>
+                {/if}
               </th>
               <th class="hide-md" style="width: 96px">SOURCE</th>
               <th class="right" style="width: 92px">
-                <button
-                  type="button"
-                  class={['sort-btn', sort === 'size' && 'active']}
-                  onclick={() => changeSort('size')}
-                >
+                {#if isFreshMode}
                   <span>SIZE</span>
-                  {#if sort === 'size'}
-                    <Icon name={dir === 'asc' ? 'chevron-up' : 'chevron-down'} size={11} />
-                  {/if}
-                </button>
+                {:else}
+                  <button
+                    type="button"
+                    class={['sort-btn', sort === 'size' && 'active']}
+                    onclick={() => changeSort('size')}
+                  >
+                    <span>SIZE</span>
+                    {#if sort === 'size'}
+                      <Icon name={dir === 'asc' ? 'chevron-up' : 'chevron-down'} size={11} />
+                    {/if}
+                  </button>
+                {/if}
               </th>
               <th class="right" style="width: 112px">
-                <button
-                  type="button"
-                  class={['sort-btn', sort === 'seeders' && 'active']}
-                  onclick={() => changeSort('seeders')}
-                >
+                {#if isFreshMode}
                   <span>SEED / LEECH</span>
-                  {#if sort === 'seeders'}
-                    <Icon name={dir === 'asc' ? 'chevron-up' : 'chevron-down'} size={11} />
-                  {/if}
-                </button>
+                {:else}
+                  <button
+                    type="button"
+                    class={['sort-btn', sort === 'seeders' && 'active']}
+                    onclick={() => changeSort('seeders')}
+                  >
+                    <span>SEED / LEECH</span>
+                    {#if sort === 'seeders'}
+                      <Icon name={dir === 'asc' ? 'chevron-up' : 'chevron-down'} size={11} />
+                    {/if}
+                  </button>
+                {/if}
               </th>
-              <th class="right hide-sm" style="width: 66px">
-                <button
-                  type="button"
-                  class={['sort-btn', sort === 'age' && 'active']}
-                  onclick={() => changeSort('age')}
-                >
+              <th class="right" style="width: 66px">
+                {#if isFreshMode}
                   <span>AGE</span>
-                  {#if sort === 'age'}
-                    <Icon name={dir === 'asc' ? 'chevron-up' : 'chevron-down'} size={11} />
-                  {/if}
-                </button>
+                {:else}
+                  <button
+                    type="button"
+                    class={['sort-btn', sort === 'age' && 'active']}
+                    onclick={() => changeSort('age')}
+                  >
+                    <span>AGE</span>
+                    {#if sort === 'age'}
+                      <Icon name={dir === 'asc' ? 'chevron-up' : 'chevron-down'} size={11} />
+                    {/if}
+                  </button>
+                {/if}
               </th>
               <th class="right" style="width: 76px">MAGNET</th>
             </tr>
@@ -785,16 +1158,25 @@
           <tbody>
             {#if loading && items.length === 0}
               <tr>
-                <td colspan="7" class="empty-cell muted">Loading index...</td>
+                <td colspan="7" class="empty-cell muted">{isFreshMode ? 'Loading releases...' : 'Loading index...'}</td>
               </tr>
             {:else if items.length === 0}
               <tr>
                 <td colspan="7" class="empty-cell">
                   <div class="empty-state">
-                    <Icon name="search" size={18} />
-                    <span>No indexed torrents match the current query</span>
-                    {#if activeFilterCount > 0}
-                      <button type="button" class="btn btn-sm" onclick={resetFilters}>Clear filters</button>
+                    {#if isFreshMode}
+                      <span>No releases {FRESH_WINDOW_LABELS[freshWindow]}{#if freshSelectedLabel} in {freshSelectedLabel}{/if}</span>
+                      {#if category}
+                        <button type="button" class="btn btn-sm" onclick={() => setFreshCategory('')}>Clear category</button>
+                      {:else if largerFreshWindow}
+                        <button type="button" class="btn btn-sm" onclick={expandFreshWindow}>Show {FRESH_WINDOW_LABELS[largerFreshWindow]}</button>
+                      {/if}
+                    {:else}
+                      <Icon name="search" size={18} />
+                      <span>No indexed torrents match the current query</span>
+                      {#if activeFilterCount > 0}
+                        <button type="button" class="btn btn-sm" onclick={resetFilters}>Clear filters</button>
+                      {/if}
                     {/if}
                   </div>
                 </td>
@@ -816,31 +1198,33 @@
                       class="modern-rel-title"
                       onclick={(e) => {
                         e.preventDefault();
-                        navigate(`/torrents/${item.id}`);
+                        openTorrent(item.id);
                       }}
                     >
                       {item.name}
                     </a>
                     <div class="modern-rel-sub mono">
                       <span>hash:{item.magnet_hash.slice(0, 16)}</span>
-                      <span class="muted">·</span>
-                      <span>{item.source_slug}</span>
+                      <span class="modern-src-sub">
+                        <span class="muted">·</span>
+                        <span>{item.source_slug}</span>
+                      </span>
                       {#if item.file_count > 1}
                         <span class="muted">·</span>
                         <span>{item.file_count} files</span>
                       {/if}
-                      {#if item.is_dht}
+                      {#if item.is_dht && item.source_slug !== 'dht'}
                         <span class="muted">·</span>
                         <span class="accent-txt">dht</span>
                       {/if}
                     </div>
                   </td>
-                  <td class="hide-md muted mono" style="font-size: 12px">{item.source_slug}</td>
-                  <td class="right mono" style="font-size: 12px; white-space: nowrap">{formatBytes(item.size_in_bytes)}</td>
+                  <td class="hide-md muted mono" style="font-size: 13px">{item.source_slug}</td>
+                  <td class="right mono" style="font-size: 13px; white-space: nowrap">{formatBytes(item.size_in_bytes)}</td>
                   <td class="right">
                     <SwarmBar seeders={item.seeders} leechers={item.leechers} compact />
                   </td>
-                  <td class="right mono muted hide-sm" style="font-size: 12px; white-space: nowrap">
+                  <td class="right mono muted" style="font-size: 13px; white-space: nowrap">
                     {formatRelativeAge(item.published_at)}
                   </td>
                   <td class="right">
@@ -876,9 +1260,9 @@
     </div>
 
     <div class="results-footer">
-      <span class="mono muted" style="font-size: 11px">
+      <span class="mono muted" style="font-size: 13px">
         {formatNumber(total)} {total === 1 ? 'match' : 'matches'}
-        {#if sseActive} · querying live sources{/if}
+        {#if sseActive} · querying sources{/if}
       </span>
 
       {#if totalPages > 1}
@@ -886,7 +1270,7 @@
           <button type="button" class="btn btn-sm" disabled={page <= 1} onclick={() => goPage(page - 1)}>
             Previous
           </button>
-          <span class="mono muted" style="font-size: 11px">Page {page} / {totalPages}</span>
+          <span class="mono muted" style="font-size: 13px">Page {page} / {totalPages}</span>
           <button type="button" class="btn btn-sm" disabled={page >= totalPages} onclick={() => goPage(page + 1)}>
             Next
           </button>
@@ -897,6 +1281,9 @@
 {:else}
   <!-- ================= RETRO UNDERGROUND SCENE TRACKER VIEW ================= -->
   <div class="retro-index">
+    {#if isFreshMode}
+      {@render freshPanelRetro()}
+    {:else}
     <!-- Full-Width Bordered MAGNET.QUERY // SEARCH & FILTER Box -->
     <section class="panel" aria-label="Search and filter">
       <div class="panel-bar">
@@ -905,31 +1292,22 @@
           <span>MAGNET.QUERY // SEARCH &amp; FILTER</span>
         </h2>
 
-        <div class="retro-live-readout mono" aria-live="polite">
+        <div class="retro-source-readout mono" aria-live="polite">
           {#if sourceStatuses.length > 0}
             {#each sourceStatuses as src (src.slug)}
-              <span class="r-live-item" title={src.error ? src.error : `${src.name}: ${src.status}`}>
-                <span class="led {ledClassForStatus(src.status)}"></span>
-                <span>{src.slug}</span>
+              <span
+                class="r-src-item"
+                title={src.error ? src.error : `${src.name} (${src.slug}): ${src.status}`}
+              >
                 {#if src.status === 'done' || src.status === 'cached'}
-                  <span class="r-ok">+{src.indexed}</span>
+                  <span class="r-ok">[{shortSourceCode(src.slug, src.name)} +{src.indexed}{src.status === 'cached' ? ' cached' : ''}]</span>
                 {:else if src.status === 'error' || src.status === 'timed_out'}
-                  <span class="r-err">{src.status === 'timed_out' ? 'to' : 'err'}</span>
+                  <span class="r-err">[{shortSourceCode(src.slug, src.name)} {src.status === 'timed_out' ? 'timeout' : 'err'}]</span>
                 {:else}
-                  <span class="r-dim">...</span>
+                  <span class="r-dim">[{shortSourceCode(src.slug, src.name)} {src.status}]</span>
                 {/if}
               </span>
             {/each}
-          {:else if meta}
-            {#each meta.sources.filter((s) => s.slug !== 'dht').slice(0, 6) as src (src.id)}
-              <span class="r-live-item" title={`${src.name}: ${src.enabled ? 'enabled' : 'disabled'}`}>
-                <span class={['led', src.enabled ? 'ok' : 'off']}></span>
-                <span>{src.slug}</span>
-                <span class="r-dim">{formatNumber(src.count)}</span>
-              </span>
-            {/each}
-          {:else}
-            <span class="r-dim">SOURCES {enabledSourceCount}/{totalSourceCount}</span>
           {/if}
         </div>
       </div>
@@ -941,7 +1319,7 @@
               bind:this={searchInputEl}
               class="input retro-search-input mono"
               type="search"
-              placeholder="Query release, group, codec, or infohash ( / to focus )"
+              placeholder="Release or infohash ( / )"
               aria-label="Search torrents"
               bind:value={q}
             />
@@ -951,14 +1329,19 @@
             [ SEARCH ]
           </button>
 
-          <label class="checkbox-row retro-check">
-            <input type="checkbox" bind:checked={namesOnly} onchange={applyFilterChange} />
-            <span>Names Only</span>
-          </label>
+          {#if q.trim()}
+            <button type="button" class="retro-bracket-btn mono" onclick={clearQuery}>
+              [ CLR ]
+            </button>
+          {/if}
 
           <label class="checkbox-row retro-check">
-            <input type="checkbox" bind:checked={includeDht} onchange={applyFilterChange} />
-            <span>+ DHT</span>
+            <input
+              type="checkbox"
+              checked={namesOnly}
+              onchange={(e) => setNamesOnly((e.currentTarget as HTMLInputElement).checked)}
+            />
+            <span>Names Only</span>
           </label>
 
           <button
@@ -983,21 +1366,24 @@
         <!-- Bracketed Category Row + Right-Aligned Source Toggle Brackets -->
         <div class="retro-filter-strip mono">
           <div class="retro-brackets" role="group" aria-label="Category filter">
+            <span class="field-label">Categories</span>
             <button
               type="button"
               class={['rk-chip', !category && 'active']}
+              aria-pressed={!category}
               onclick={() => setCategoryFilter('')}
             >
-              [ALL]
+              <span>[ALL]</span>
             </button>
             {#if meta}
               {#each meta.categories as cat (cat.id)}
                 <button
                   type="button"
                   class={['rk-chip', selectedRootCat?.id === cat.id && 'active']}
+                  aria-pressed={selectedRootCat?.id === cat.id}
                   onclick={() => setCategoryFilter(String(cat.id))}
                 >
-                  [{cat.name.toUpperCase()} {cat.count}]
+                  <span>[{cat.name.toUpperCase()} {formatNumber(cat.count)}]</span>
                 </button>
               {/each}
             {/if}
@@ -1005,21 +1391,24 @@
 
           {#if meta && meta.sources.length > 0}
             <div class="retro-brackets retro-src-brackets" role="group" aria-label="Source filter">
+              <span class="field-label">Sources</span>
               <button
                 type="button"
                 class={['rk-chip', selectedSources.length === 0 && 'active']}
+                aria-pressed={selectedSources.length === 0}
                 onclick={clearSources}
               >
-                [ALL]
+                <span>[ALL]</span>
               </button>
               {#each meta.sources as src (src.id)}
                 <button
                   type="button"
-                  class={['rk-chip', selectedSources.includes(src.slug) && 'active', !src.enabled && 'disabled-src']}
-                  title={`${src.name} (${formatNumber(src.count)} indexed)`}
+                  class={['rk-chip', selectedSources.includes(src.slug) && 'active', siteDisabled(src) && 'disabled-src']}
+                  aria-pressed={selectedSources.includes(src.slug)}
+                  title={`${src.name}: ${formatNumber(src.count)} indexed${siteDisabled(src) ? ' (disabled)' : ''}`}
                   onclick={() => toggleSource(src.slug)}
                 >
-                  [{shortSourceCode(src.slug, src.name)}]
+                  <span>[{shortSourceCode(src.slug, src.name)} {formatNumber(src.count)}]</span>
                 </button>
               {/each}
             </div>
@@ -1032,17 +1421,19 @@
             <button
               type="button"
               class={['rk-sub', category === String(selectedRootCat.id) && 'active']}
-              onclick={() => setCategoryFilter(String(selectedRootCat.id))}
+              aria-pressed={category === String(selectedRootCat.id)}
+              onclick={() => selectCategoryExact(String(selectedRootCat.id))}
             >
-              [ALL {selectedRootCat.name.toUpperCase()}]
+              <span>[ALL {selectedRootCat.name.toUpperCase()}]</span>
             </button>
             {#each selectedRootCat.children as child (child.id)}
               <button
                 type="button"
                 class={['rk-sub', category === String(child.id) && 'active']}
+                aria-pressed={category === String(child.id)}
                 onclick={() => setCategoryFilter(String(child.id))}
               >
-                [{child.name.split('/')[1]?.toUpperCase() ?? child.name.toUpperCase()} {child.count}]
+                <span>[{child.name.split('/')[1]?.toUpperCase() ?? child.name.toUpperCase()} {formatNumber(child.count)}]</span>
               </button>
             {/each}
           </div>
@@ -1063,6 +1454,7 @@
         {/if}
       </div>
     </section>
+    {/if}
 
     {#if error}
       <div class="alert alert-error" role="alert">
@@ -1079,71 +1471,96 @@
             <tr>
               <th class="center" style="width: 78px">TYPE</th>
               <th>
-                <button
-                  type="button"
-                  class={['sort-btn', sort === 'relevance' && 'active']}
-                  onclick={() => changeSort('relevance')}
-                >
-                  <span>RELEASE NAME // INFO</span>
-                  {#if sort === 'relevance'}
-                    <span>{dir === 'asc' ? '▲' : '▼'}</span>
-                  {/if}
-                </button>
+                {#if isFreshMode}
+                  <span>RELEASE<span class="hide-sm">&nbsp;NAME // INFO</span></span>
+                {:else}
+                  <button
+                    type="button"
+                    class={['sort-btn', sort === 'relevance' && 'active']}
+                    onclick={() => changeSort('relevance')}
+                  >
+                    <span>RELEASE<span class="hide-sm">&nbsp;NAME // INFO</span></span>
+                    {#if sort === 'relevance'}
+                      <span>{dir === 'asc' ? '▲' : '▼'}</span>
+                    {/if}
+                  </button>
+                {/if}
               </th>
               <th class="right hide-md" style="width: 54px">FILES</th>
               <th class="center hide-sm" style="width: 62px">SRC</th>
-              <th class="right hide-sm" style="width: 66px">
-                <button
-                  type="button"
-                  class={['sort-btn', sort === 'age' && 'active']}
-                  onclick={() => changeSort('age')}
-                >
+              <th class="right" style="width: 66px">
+                {#if isFreshMode}
                   <span>AGE</span>
-                  {#if sort === 'age'}
-                    <span>{dir === 'asc' ? '▲' : '▼'}</span>
-                  {/if}
-                </button>
+                {:else}
+                  <button
+                    type="button"
+                    class={['sort-btn', sort === 'age' && 'active']}
+                    onclick={() => changeSort('age')}
+                  >
+                    <span>AGE</span>
+                    {#if sort === 'age'}
+                      <span>{dir === 'asc' ? '▲' : '▼'}</span>
+                    {/if}
+                  </button>
+                {/if}
               </th>
               <th class="right" style="width: 82px">
-                <button
-                  type="button"
-                  class={['sort-btn', sort === 'size' && 'active']}
-                  onclick={() => changeSort('size')}
-                >
+                {#if isFreshMode}
                   <span>SIZE</span>
-                  {#if sort === 'size'}
-                    <span>{dir === 'asc' ? '▲' : '▼'}</span>
-                  {/if}
-                </button>
+                {:else}
+                  <button
+                    type="button"
+                    class={['sort-btn', sort === 'size' && 'active']}
+                    onclick={() => changeSort('size')}
+                  >
+                    <span>SIZE</span>
+                    {#if sort === 'size'}
+                      <span>{dir === 'asc' ? '▲' : '▼'}</span>
+                    {/if}
+                  </button>
+                {/if}
               </th>
               <th class="right" style="width: 64px">
-                <button
-                  type="button"
-                  class={['sort-btn', sort === 'seeders' && 'active']}
-                  onclick={() => changeSort('seeders')}
-                >
+                {#if isFreshMode}
                   <span>SE</span>
-                  {#if sort === 'seeders'}
-                    <span>{dir === 'asc' ? '▲' : '▼'}</span>
-                  {/if}
-                </button>
+                {:else}
+                  <button
+                    type="button"
+                    class={['sort-btn', sort === 'seeders' && 'active']}
+                    onclick={() => changeSort('seeders')}
+                  >
+                    <span>SE</span>
+                    {#if sort === 'seeders'}
+                      <span>{dir === 'asc' ? '▲' : '▼'}</span>
+                    {/if}
+                  </button>
+                {/if}
               </th>
-              <th class="right hide-sm" style="width: 58px">LE</th>
+              <th class="right" style="width: 58px">LE</th>
               <th class="center" style="width: 56px">DL</th>
             </tr>
           </thead>
           <tbody>
             {#if loading && items.length === 0}
               <tr>
-                <td colspan="9" class="empty-cell muted mono">QUERYING INDEX...</td>
+                <td colspan="9" class="empty-cell muted mono">{isFreshMode ? 'LOADING RELEASES...' : 'QUERYING INDEX...'}</td>
               </tr>
             {:else if items.length === 0}
               <tr>
                 <td colspan="9" class="empty-cell">
                   <div class="empty-state mono">
-                    <span>[ NO MATCHING RELEASES ]</span>
-                    {#if activeFilterCount > 0}
-                      <button type="button" class="btn btn-sm btn-bevel" onclick={resetFilters}>[ CLEAR FILTERS ]</button>
+                    {#if isFreshMode}
+                      <span>[ NO RELEASES {FRESH_WINDOW_LABELS[freshWindow].toUpperCase()}{#if freshSelectedLabel} IN {freshSelectedLabel.toUpperCase()}{/if} ]</span>
+                      {#if category}
+                        <button type="button" class="btn btn-sm btn-bevel" onclick={() => setFreshCategory('')}>[ CLEAR CATEGORY ]</button>
+                      {:else if largerFreshWindow}
+                        <button type="button" class="btn btn-sm btn-bevel" onclick={expandFreshWindow}>[ SHOW {largerFreshWindow.toUpperCase()} ]</button>
+                      {/if}
+                    {:else}
+                      <span>[ NO MATCHING RELEASES ]</span>
+                      {#if activeFilterCount > 0}
+                        <button type="button" class="btn btn-sm btn-bevel" onclick={resetFilters}>[ CLEAR FILTERS ]</button>
+                      {/if}
                     {/if}
                   </div>
                 </td>
@@ -1165,24 +1582,24 @@
                       class="scene-rel-link"
                       onclick={(e) => {
                         e.preventDefault();
-                        navigate(`/torrents/${item.id}`);
+                        openTorrent(item.id);
                       }}
                     >
                       {item.name}
                     </a>
-                    {#if isFresh(item.published_at)}
-                      <span class="tag-new mono">[NEW]</span>
+                    {#if isFresh(item.published_at) && !isFreshMode}
+                      <span class="tag-new mono hide-sm">[NEW]</span>
                     {/if}
                     {#if item.is_dht}
-                      <span class="tag-dht mono">[DHT]</span>
+                      <span class={['tag-dht mono', item.source_slug === 'dht' && 'mobile-only']}>[DHT]</span>
                     {/if}
                   </td>
-                  <td class="right mono muted hide-md">{item.file_count || 1}</td>
+                  <td class="right mono muted hide-md"><span class="retro-crisp-text">{item.file_count || 1}</span></td>
                   <td class="center mono hide-sm src-code">{shortSourceCode(item.source_slug, item.source)}</td>
-                  <td class="right mono muted hide-sm">{formatRelativeAge(item.published_at)}</td>
-                  <td class="right mono size-val">{formatBytes(item.size_in_bytes)}</td>
-                  <td class="right mono se-val">{item.seeders !== null ? formatNumber(item.seeders) : '—'}</td>
-                  <td class="right mono le-val hide-sm">{item.leechers !== null ? formatNumber(item.leechers) : '—'}</td>
+                  <td class="right mono muted"><span class="retro-crisp-text">{formatRelativeAge(item.published_at)}</span></td>
+                  <td class="right mono size-val"><span class="retro-crisp-text">{formatBytes(item.size_in_bytes)}</span></td>
+                  <td class="right se-val" title="Seeders"><span class="retro-crisp-text">{item.seeders !== null ? formatNumber(item.seeders) : '—'}</span></td>
+                  <td class="right le-val" title="Leechers"><span class="retro-crisp-text">{item.leechers !== null ? formatNumber(item.leechers) : '—'}</span></td>
                   <td class="center">
                     <div class="dl-btns">
                       {#if sanitizeMagnetUrl(item.magnet_url)}
@@ -1217,7 +1634,7 @@
       <div class="scene-table-foot mono">
         <span>
           MATCHES: <strong>{formatNumber(total)}</strong>
-          {#if sseActive} · [SSE ACTIVE]{/if}
+          {#if sseActive} · [QUERYING]{/if}
           <span class="hide-md muted"> · [j/k] MOVE · [ENTER] DOSSIER · [c] COPY</span>
         </span>
 
@@ -1235,8 +1652,8 @@
       </div>
     </section>
 
-    <!-- Collapsible Bottom LIVE DHT / PRE WIRE Strip -->
-    <section class="panel wire-panel" aria-label="Live DHT and Pre Wire">
+    {#if !isFreshMode}
+    <section class="panel wire-panel" aria-label="DHT and Pre Wire">
       <button
         type="button"
         class="wire-bar"
@@ -1245,11 +1662,10 @@
       >
         <span class="wire-title">
           <span class="amber-sq" aria-hidden="true"></span>
-          <span>LIVE DHT / PRE WIRE</span>
+          <span>DHT / PRE WIRE</span>
           <span class="wire-count mono">[{meta?.wire?.length ?? 0}]</span>
         </span>
         <span class="wire-toggle mono">
-          <span class="wire-dot" aria-hidden="true"></span>
           <span>{wireOpen ? '[-]' : '[+]'}</span>
         </span>
       </button>
@@ -1257,7 +1673,7 @@
       {#if wireOpen}
         <div class="wire-body mono">
           {#if meta && meta.wire && meta.wire.length > 0}
-            {#each meta.wire.slice(0, 8) as entry (entry.id)}
+            {#each meta.wire as entry (entry.id)}
               <a
                 href={`/torrents/${entry.id}`}
                 class="wire-line"
@@ -1285,6 +1701,7 @@
         </div>
       {/if}
     </section>
+    {/if}
   </div>
 {/if}
 
@@ -1298,12 +1715,13 @@
     background: var(--bg-well);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-sm);
-    font-size: 11px;
+    font-size: 13px;
     color: var(--text-secondary);
   }
 
   .syntax-strip code {
     color: var(--accent-strong);
+    font-weight: 700;
     margin-right: 4px;
   }
 
@@ -1350,8 +1768,9 @@
     flex-direction: column;
     align-items: center;
     gap: 8px;
-    color: var(--text-muted);
-    font-size: 12px;
+    color: var(--text-secondary);
+    font-size: 13px;
+    font-weight: 500;
   }
 
   .src-err {
@@ -1364,6 +1783,135 @@
     gap: 4px;
   }
 
+  /* ---------------- Fresh releases panel ---------------- */
+  .fresh-panel-modern {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    background: var(--bg-plate);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+  }
+
+  .fresh-modern-head {
+    display: flex;
+    align-items: center;
+    gap: 8px 12px;
+    flex-wrap: wrap;
+  }
+
+  .fresh-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .fresh-windows {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-well);
+  }
+
+  .fresh-win-btn {
+    border: 0;
+    background: transparent;
+    padding: 4px 10px;
+    border-radius: var(--radius-sm);
+    color: var(--text-secondary);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .fresh-win-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-plate-raised);
+  }
+
+  .fresh-win-btn.active {
+    background: var(--accent-dim);
+    color: var(--accent-strong);
+    box-shadow: inset 0 0 0 1px var(--accent-border);
+  }
+
+  .fresh-cats,
+  .fresh-subcats {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .fresh-subcats {
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .fresh-sub-label {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-muted);
+    margin-right: 2px;
+  }
+
+  .fresh-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .fresh-chip:hover {
+    color: var(--text-primary);
+    background: var(--bg-plate-raised);
+  }
+
+  .fresh-chip.active {
+    background: var(--accent-dim);
+    border-color: var(--accent-border);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .fresh-count {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .fresh-chip.active .fresh-count {
+    color: var(--text-secondary);
+  }
+
+  .fresh-retro-body {
+    gap: 6px;
+  }
+
+  .fresh-retro-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 3px 8px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+
   /* ---------------- Retro Underground Scene Tracker ---------------- */
   .retro-index {
     display: flex;
@@ -1371,16 +1919,17 @@
     gap: 10px;
   }
 
-  .retro-live-readout {
+  .retro-source-readout {
     display: inline-flex;
     align-items: center;
     gap: 10px;
-    font-size: 10.5px;
+    font-size: 13px;
+    font-weight: 600;
     flex-wrap: wrap;
     padding: 3px 0;
   }
 
-  .r-live-item {
+  .r-src-item {
     display: inline-flex;
     align-items: center;
     gap: 4px;
@@ -1389,7 +1938,7 @@
 
   .r-ok { color: #54e87e; }
   .r-err { color: #ff6e63; }
-  .r-dim { color: #95a3b8; }
+  .r-dim { color: #b6c3d9; }
 
   .retro-query-body {
     padding: 9px 10px;
@@ -1413,7 +1962,7 @@
 
   .retro-search-input {
     height: 28px;
-    font-size: 12.5px;
+    font-size: 13px;
     padding: 0 10px;
     border-color: var(--border-strong);
   }
@@ -1426,11 +1975,12 @@
   .retro-search-btn {
     height: 28px;
     padding: 0 12px;
-    font-size: 11px;
+    font-size: 13px;
   }
 
   .retro-check {
-    font-size: 11.5px;
+    font-size: 13px;
+    font-weight: 500;
     color: var(--text-secondary);
   }
 
@@ -1439,7 +1989,8 @@
     background: transparent;
     padding: 2px 4px;
     color: var(--text-secondary);
-    font-size: 11px;
+    font-size: 13px;
+    font-weight: 600;
     cursor: pointer;
     white-space: nowrap;
   }
@@ -1455,11 +2006,16 @@
 
   .retro-filter-strip {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px 14px;
-    flex-wrap: wrap;
+    flex-direction: column;
+    gap: 4px;
     padding-top: 2px;
+  }
+
+  .retro-brackets .field-label,
+  .fresh-retro-row .field-label {
+    min-width: 76px;
+    font-family: var(--font-sans);
+    font-weight: 600;
   }
 
   .retro-brackets {
@@ -1472,9 +2028,11 @@
   .rk-chip {
     border: 1px solid transparent;
     background: transparent;
-    padding: 2px 5px;
-    font-family: var(--font-mono);
-    font-size: 10.5px;
+    padding: 3px 6px;
+    font-family: var(--font-sans);
+    font-variant-numeric: tabular-nums;
+    font-size: 13px;
+    font-weight: 600;
     color: var(--text-secondary);
     border-radius: 1px;
     cursor: pointer;
@@ -1493,8 +2051,8 @@
     color: var(--text-primary);
   }
 
-  .rk-chip.disabled-src {
-    opacity: 0.5;
+  .rk-chip.disabled-src:not(.active) {
+    color: var(--text-muted);
   }
 
   .retro-subcats {
@@ -1511,10 +2069,12 @@
   .rk-sub {
     border: 0;
     background: transparent;
-    padding: 1px 5px;
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    color: var(--text-muted);
+    padding: 2px 6px;
+    font-family: var(--font-sans);
+    font-variant-numeric: tabular-nums;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-secondary);
     cursor: pointer;
   }
 
@@ -1537,7 +2097,7 @@
   .scene-table {
     width: 100%;
     border-collapse: collapse;
-    font-size: 12px;
+    font-size: 13px;
   }
 
   .scene-table thead th {
@@ -1549,7 +2109,7 @@
     border-bottom: 1px solid var(--chrome-bar-seam);
     border-right: 1px solid var(--chrome-bar-seam);
     font-family: var(--font-display);
-    font-size: 10.5px;
+    font-size: 13px;
     font-weight: 700;
     letter-spacing: 0.04em;
     text-transform: uppercase;
@@ -1578,7 +2138,7 @@
   }
 
   .scene-table tbody tr {
-    height: 29px;
+    height: 32px;
     background: var(--bg-well);
   }
 
@@ -1596,11 +2156,15 @@
   }
 
   .scene-table tbody td {
-    padding: 3px 7px;
+    padding: 4px 7px;
     border-bottom: 1px solid var(--table-grid);
     border-right: 1px solid var(--table-grid);
     vertical-align: middle;
     white-space: nowrap;
+    color: var(--text-secondary);
+    font-family: var(--font-sans);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
   }
 
   .scene-table tbody td:last-child {
@@ -1611,15 +2175,17 @@
     border-bottom: 0;
   }
 
-  .scene-rel-cell {
-    white-space: normal !important;
+  .scene-table tbody .scene-rel-cell {
+    white-space: normal;
     min-width: 240px;
     max-width: 720px;
   }
 
   .scene-rel-link {
     color: var(--text-primary);
-    font-weight: 500;
+    font-weight: 600;
+    font-size: 14px;
+    line-height: 1.35;
     word-break: break-word;
   }
 
@@ -1634,38 +2200,33 @@
 
   .tag-new {
     margin-left: 6px;
-    font-size: 10px;
+    font-size: 12px;
     color: var(--amber-text);
-    font-weight: 400;
+    font-weight: 700;
+  }
+
+  @media (min-width: 761px) {
+    .tag-dht.mobile-only { display: none; }
   }
 
   .tag-dht {
     margin-left: 5px;
-    font-size: 10px;
+    font-size: 12px;
     color: var(--accent-strong);
-    font-weight: 400;
+    font-weight: 700;
   }
 
-  .src-code {
-    font-size: 11px;
-    color: var(--text-secondary);
-  }
-
-  .size-val {
-    font-size: 11.5px;
+  .scene-table tbody td:is(.src-code, .size-val, .se-val, .le-val) {
+    font-weight: 600;
     color: var(--text-primary);
   }
 
-  .se-val {
-    font-size: 11.5px;
+  .scene-table tbody td.se-val {
     color: var(--se-color);
-    font-weight: 700;
   }
 
-  .le-val {
-    font-size: 11.5px;
+  .scene-table tbody td.le-val {
     color: var(--le-color);
-    font-weight: 700;
   }
 
   .dl-btns {
@@ -1678,14 +2239,14 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 19px;
-    height: 18px;
+    width: 22px;
+    height: 20px;
     padding: 0;
     border: 1px solid var(--bevel-btn-border);
     border-radius: 1px;
     background: var(--bevel-btn-bg);
     color: var(--bevel-btn-fg);
-    font-size: 10px;
+    font-size: 12px;
     font-weight: 700;
     line-height: 1;
     cursor: pointer;
@@ -1717,7 +2278,7 @@
     padding: 5px 10px;
     background: var(--bg-plate);
     border-top: 1px solid var(--border);
-    font-size: 10.5px;
+    font-size: 13px;
     color: var(--text-secondary);
     flex-wrap: wrap;
   }
@@ -1728,7 +2289,7 @@
     gap: 6px;
   }
 
-  /* Bottom LIVE DHT / PRE WIRE strip */
+  /* Bottom DHT / PRE WIRE strip */
   .wire-panel {
     padding: 0 !important;
   }
@@ -1753,14 +2314,14 @@
     align-items: center;
     gap: 7px;
     font-family: var(--font-display);
-    font-size: 10.5px;
+    font-size: 13px;
     font-weight: 700;
     letter-spacing: 0.05em;
     text-transform: uppercase;
   }
 
   .wire-count {
-    font-size: 10px;
+    font-size: 12px;
     color: #9bb0ca;
     font-weight: 400;
   }
@@ -1769,30 +2330,27 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 10px;
+    font-size: 12px;
     color: #cbd5e1;
-  }
-
-  .wire-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--amber);
-    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5);
   }
 
   .wire-body {
     background: var(--bg-input);
-    padding: 6px 10px !important;
+    padding: 0 10px;
     display: flex;
     flex-direction: column;
-    gap: 2px;
-    font-size: 11px;
-    line-height: 1.45;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 24px;
+    max-height: 72px;
+    overflow-y: auto;
+    scroll-snap-type: y proximity;
   }
 
   .wire-line {
     display: flex;
+    flex-shrink: 0;
+    scroll-snap-align: start;
     align-items: baseline;
     gap: 5px;
     color: var(--text-secondary);
@@ -1808,12 +2366,12 @@
     background: var(--bg-well-hover);
   }
 
-  .wire-ts { color: var(--text-muted); flex-shrink: 0; }
+  .wire-ts { color: var(--text-secondary); flex-shrink: 0; }
   .wire-src { color: var(--accent-strong); flex-shrink: 0; }
   .wire-src.dht { color: var(--amber-text); }
-  .wire-name { color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; }
+  .wire-name { color: var(--text-primary); font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
   .wire-line:hover .wire-name { color: var(--amber-text); }
-  .wire-sep { color: var(--text-muted); flex-shrink: 0; }
+  .wire-sep { color: var(--text-secondary); flex-shrink: 0; }
   .wire-meta { color: var(--text-secondary); flex-shrink: 0; }
   .wire-se { color: var(--se-color); flex-shrink: 0; }
   .wire-le { color: var(--le-color); flex-shrink: 0; }
@@ -1852,6 +2410,7 @@
 
   .modern-search-input {
     height: 36px;
+    font-size: 14px;
     padding-left: 34px;
     padding-right: 36px;
     border-radius: var(--radius-md);
@@ -1881,7 +2440,7 @@
     background: var(--bg-plate);
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
-    font-size: 11.5px;
+    font-size: 13px;
   }
 
   .timing-left,
@@ -1907,6 +2466,14 @@
     color: var(--text-secondary);
   }
 
+  .modern-timing-strip .muted {
+    color: var(--text-secondary);
+  }
+
+  .timing-slug {
+    font-weight: 600;
+  }
+
   .modern-table-card {
     background: var(--bg-well);
     border: 1px solid var(--border);
@@ -1917,16 +2484,17 @@
   .modern-table {
     width: 100%;
     border-collapse: collapse;
-    font-size: 12.5px;
+    font-size: 13px;
   }
 
   .modern-table thead th {
     text-align: left;
     padding: 9px 12px;
     font-family: var(--font-mono);
-    font-size: 10.5px;
+    font-size: 13px;
+    font-weight: 700;
     letter-spacing: 0.04em;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     background: var(--bg-plate);
     border-bottom: 1px solid var(--border);
     white-space: nowrap;
@@ -1957,8 +2525,12 @@
   }
 
   .modern-table tbody td {
-    padding: 9px 12px;
+    padding: 7px 12px;
     vertical-align: middle;
+    color: var(--text-secondary);
+    font-family: var(--font-sans);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
   }
 
   .modern-rel-cell {
@@ -1968,8 +2540,9 @@
 
   .modern-rel-title {
     color: var(--text-primary);
-    font-weight: 500;
-    font-size: 13px;
+    font-weight: 600;
+    font-size: 14px;
+    line-height: 1.35;
     word-break: break-word;
     display: inline-block;
   }
@@ -1980,13 +2553,23 @@
   }
 
   .modern-rel-sub {
-    font-size: 11px;
-    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
     display: flex;
     align-items: center;
     gap: 5px;
     margin-top: 2px;
     flex-wrap: wrap;
+  }
+
+  /* Source slug in subline only when SOURCE column is hidden (<=1080px, global .hide-md). */
+  @media (min-width: 1081px) {
+    .modern-src-sub {
+      display: none;
+    }
   }
 
   .accent-txt {
@@ -2031,5 +2614,83 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
+  }
+
+  @media (max-width: 760px) {
+    .fresh-retro-row {
+      gap: 4px;
+    }
+
+    .fresh-retro-row .field-label {
+      min-width: 0;
+    }
+
+    /* Keep all sort controls, release names and magnet actions within reach. */
+    table, thead, tbody {
+      display: block;
+    }
+
+    thead tr, tbody tr {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
+    thead th:not(:has(button)) {
+      display: none;
+    }
+
+    :is(.scene-table, .modern-table) thead tr th:has(button) {
+      display: flex;
+      flex: 1 0 max-content;
+      justify-content: center;
+      align-items: center;
+      min-height: 32px;
+      padding: 4px;
+    }
+
+    :is(.scene-table, .modern-table) tbody tr {
+      height: auto;
+      gap: 6px 10px;
+      padding: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    :is(.scene-table, .modern-table) tbody tr td {
+      border: 0;
+      padding: 0;
+    }
+
+    .scene-table tbody .scene-rel-cell,
+    .modern-rel-cell {
+      min-width: 0;
+      flex: 1 1 calc(100% - 90px);
+    }
+
+    tbody td:last-child {
+      margin-left: auto;
+    }
+
+    tbody td.empty-cell {
+      width: 100%;
+    }
+
+    .se-val::before { content: 'SE '; }
+    .le-val::before { content: 'LE '; }
+
+    .wire-line .wire-sep, .wire-meta, .wire-se, .wire-le {
+      display: none;
+    }
+
+    .retro-input-wrap, .modern-search-wrap {
+      min-width: 0;
+      flex-basis: 55%;
+    }
+
+    .dl-push {
+      width: 26px;
+      height: 24px;
+      font-size: 13px;
+    }
   }
 </style>

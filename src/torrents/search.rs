@@ -33,13 +33,13 @@ pub struct SearchResult {
 pub struct FacetCounts {
     pub by_source: HashMap<u64, u64>,
     pub by_category_non_dht: HashMap<u32, u64>,
+    pub by_category_all: HashMap<u32, u64>,
 }
 
-/// Compute exact per-source and non-DHT per-category counts from Tantivy columnar fast fields.
+/// Compute exact per-source and per-category counts from Tantivy columnar fast fields.
 pub fn compute_facet_counts(store: &Store) -> Result<FacetCounts, DbError> {
     let searcher = store.tantivy_reader().searcher();
-    let mut by_source: HashMap<u64, u64> = HashMap::new();
-    let mut by_category_non_dht: HashMap<u32, u64> = HashMap::new();
+    let mut counts = FacetCounts::default();
 
     for seg in searcher.segment_readers() {
         if seg.num_docs() == 0 {
@@ -58,22 +58,21 @@ pub fn compute_facet_counts(store: &Store) -> Result<FacetCounts, DbError> {
                 }
             }
             if let Some(source_id) = source_col.first(doc_id) {
-                *by_source.entry(source_id).or_insert(0) += 1;
+                *counts.by_source.entry(source_id).or_insert(0) += 1;
             }
-            if is_dht_col.first(doc_id) == Some(0) {
-                if let Some(cat_u64) = category_col.first(doc_id) {
-                    if let Ok(cat_id) = u32::try_from(cat_u64) {
-                        *by_category_non_dht.entry(cat_id).or_insert(0) += 1;
-                    }
+            if let Some(cat_id) = category_col
+                .first(doc_id)
+                .and_then(|id| u32::try_from(id).ok())
+            {
+                *counts.by_category_all.entry(cat_id).or_insert(0) += 1;
+                if is_dht_col.first(doc_id) == Some(0) {
+                    *counts.by_category_non_dht.entry(cat_id).or_insert(0) += 1;
                 }
             }
         }
     }
 
-    Ok(FacetCounts {
-        by_source,
-        by_category_non_dht,
-    })
+    Ok(counts)
 }
 
 /// Search torrents using dual-tokenizer Tantivy queries, facet filters, exact DSL post-filtering,
@@ -676,13 +675,14 @@ mod tests {
     }
 
     #[test]
-    fn compute_facet_counts_handles_sources_dht_exclusion_and_deleted_docs() {
+    fn compute_facet_counts_handles_sources_dht_and_deleted_docs() {
         use crate::torrents::repo::{admin_update_torrent, TorrentPatch};
 
         let (store, _dir) = Store::open_temp().expect("open temp store");
         let empty = compute_facet_counts(&store).expect("empty facets");
         assert!(empty.by_source.is_empty());
         assert!(empty.by_category_non_dht.is_empty());
+        assert!(empty.by_category_all.is_empty());
 
         let now = Utc::now().timestamp();
         let mut t_a = torrent(1, "Alpha Movie", 2040, 1_000, 10, now - 10);
@@ -722,5 +722,10 @@ mod tests {
         assert_eq!(facets.by_category_non_dht.get(&2045).copied(), Some(1));
         assert_eq!(facets.by_category_non_dht.get(&5040).copied(), Some(1));
         assert_eq!(facets.by_category_non_dht.len(), 3);
+
+        // Inclusive counts add the DHT record but not the deleted document.
+        let mut expected_all = facets.by_category_non_dht.clone();
+        expected_all.insert(2040, 1);
+        assert_eq!(facets.by_category_all, expected_all);
     }
 }

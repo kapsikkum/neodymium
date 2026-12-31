@@ -11,8 +11,10 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      '/api': 'http://127.0.0.1:4000',
-      '/healthz': 'http://127.0.0.1:4000',
+      // changeOrigin must stay false so the backend sees the Vite Host
+      // (e.g. localhost:5173) matching the browser Origin header.
+      '/api': { target: 'http://127.0.0.1:4000', changeOrigin: false },
+      '/healthz': { target: 'http://127.0.0.1:4000', changeOrigin: false },
     },
   },
 });

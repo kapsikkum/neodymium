@@ -15,7 +15,7 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::auth::{self, ApiScope};
 use crate::db::models::TorrentEvent;
 use crate::db::{DhtSettingsRecord, SourceRecord, TorrentFile, TorrentRecord, UserRecord};
-use crate::dht::{self, DhtEvent, DhtPresetInfo, DhtStatsSnapshot};
+use crate::dht::{self, DhtEvent, DhtPresetInfo, DhtRateSample, DhtStatsSnapshot};
 use crate::search::{SearchEvent, SourceStatus};
 use crate::taxonomy;
 use crate::torrents::{self, ParsedQuery, SearchFilters, SortDir, SortField, TorrentPatch};
@@ -140,9 +140,15 @@ pub struct MetaResponse {
     pub wire: Vec<WireItemDto>,
 }
 
+#[derive(Deserialize)]
+pub struct MetaQuery {
+    pub include_dht: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct TorrentsQuery {
     pub q: Option<String>,
+    pub fresh: Option<String>,
     pub category: Option<String>,
     pub sources: Option<String>,
     pub include_dht: Option<String>,
@@ -219,6 +225,8 @@ pub struct TorrentsListResponse {
     pub page: usize,
     pub limit: usize,
     pub remote_terms: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fresh_counts: Option<torrents::FreshCounts>,
 }
 
 #[derive(Deserialize)]
@@ -240,6 +248,7 @@ pub struct DhtStatusResponse {
     pub settings: DhtSettingsRecord,
     pub presets: &'static [DhtPresetInfo],
     pub stats: DhtStatsSnapshot,
+    pub history: Vec<DhtRateSample>,
     pub latest: Vec<TorrentSummaryDto>,
 }
 
@@ -406,12 +415,14 @@ pub async fn auth_logout(
     Ok(resp)
 }
 
-/// `GET /api/v1/meta`
+/// `GET /api/v1/meta` (`include_dht=true` includes DHT in category counts.)
 pub async fn get_meta(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<MetaQuery>,
 ) -> Result<Json<MetaResponse>, ApiError> {
     require_ui_read(&state, &headers).await?;
+    let include_dht = parse_opt_bool(query.include_dht.as_deref())?.unwrap_or(false);
 
     let (sources, (non_dht, dht), facets, wire_records) = state
         .store
@@ -433,20 +444,21 @@ pub async fn get_meta(
         .await?;
 
     let source_map = source_lookup_map(&sources);
+    let category_counts = if include_dht {
+        &facets.by_category_all
+    } else {
+        &facets.by_category_non_dht
+    };
 
     let categories = taxonomy::tree()
         .into_iter()
         .map(|node| {
-            let own_count = facets
-                .by_category_non_dht
-                .get(&node.category.id)
-                .copied()
-                .unwrap_or(0);
+            let own_count = category_counts.get(&node.category.id).copied().unwrap_or(0);
             let children: Vec<CategoryDto> = node
                 .children
                 .into_iter()
                 .map(|c| {
-                    let count = facets.by_category_non_dht.get(&c.id).copied().unwrap_or(0);
+                    let count = category_counts.get(&c.id).copied().unwrap_or(0);
                     CategoryDto {
                         id: c.id,
                         name: c.name,
@@ -526,6 +538,49 @@ pub async fn list_or_search_torrents(
 ) -> Result<Json<TorrentsListResponse>, ApiError> {
     require_ui_read(&state, &headers).await?;
 
+    if let Some(window_secs) = parse_opt_fresh_window(query.fresh.as_deref())? {
+        // Fresh feed: local newest-first only. Query text, sort, and other filters are ignored;
+        // only category, include_dht, page, and limit shape the result.
+        let category_ids = parse_csv_u32(query.category.as_deref())?;
+        let include_dht = parse_opt_bool(query.include_dht.as_deref())?.unwrap_or(false);
+        let page = parse_page_param(query.page.as_deref())?;
+        let limit = parse_limit_param(query.limit.as_deref())?;
+        let offset = page.saturating_sub(1).saturating_mul(limit);
+        let now = Utc::now().timestamp();
+
+        let (result, source_map) = state
+            .store
+            .blocking(move |s| {
+                let source_map = source_lookup_map(&s.list_sources()?);
+                let res = torrents::list_fresh(
+                    &s,
+                    window_secs,
+                    &category_ids,
+                    include_dht,
+                    limit,
+                    offset,
+                    now,
+                )?;
+                Ok((res, source_map))
+            })
+            .await?;
+
+        let items = result
+            .items
+            .into_iter()
+            .map(|rec| to_summary_dto(rec, &source_map))
+            .collect();
+
+        return Ok(Json(TorrentsListResponse {
+            items,
+            total: result.total,
+            page,
+            limit,
+            remote_terms: Vec::new(),
+            fresh_counts: Some(result.counts),
+        }));
+    }
+
     let q_str = query.q.unwrap_or_default();
     let parsed = ParsedQuery::parse(&q_str);
     let remote_terms = parsed.remote_terms();
@@ -603,31 +658,8 @@ pub async fn list_or_search_torrents(
         }
     };
 
-    let page = query
-        .page
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            s.parse::<usize>()
-                .map_err(|_| ApiError::bad_request("invalid page"))
-        })
-        .transpose()?
-        .unwrap_or(1)
-        .max(1);
-
-    let limit = query
-        .limit
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            s.parse::<usize>()
-                .map_err(|_| ApiError::bad_request("invalid limit"))
-        })
-        .transpose()?
-        .unwrap_or(DEFAULT_TORRENTS_LIMIT)
-        .clamp(1, MAX_TORRENTS_LIMIT);
+    let page = parse_page_param(query.page.as_deref())?;
+    let limit = parse_limit_param(query.limit.as_deref())?;
 
     let offset = page.saturating_sub(1).saturating_mul(limit);
 
@@ -684,6 +716,7 @@ pub async fn list_or_search_torrents(
         page,
         limit,
         remote_terms,
+        fresh_counts: None,
     }))
 }
 
@@ -971,21 +1004,8 @@ async fn load_dht_status_payload(state: &AppState) -> Result<DhtStatusResponse, 
             let settings = s.get_dht_settings()?;
             let all_sources = s.list_sources()?;
             let source_map = source_lookup_map(&all_sources);
-            let dht_id = all_sources
-                .iter()
-                .find(|src| src.slug == "dht")
-                .map(|src| src.id)
-                .unwrap_or(1);
-            let filters = SearchFilters {
-                source_ids: vec![dht_id],
-                include_dht: true,
-                sort: SortField::PublishedAt,
-                dir: SortDir::Desc,
-                limit: DHT_LATEST_LIMIT,
-                offset: 0,
-                ..Default::default()
-            };
-            let (latest, _) = torrents::list_latest(&s, &filters)?;
+            // The monitor only needs the latest discoveries, not a full index count.
+            let latest = take_latest_records(&s, &s.keyspaces().latest_dht, DHT_LATEST_LIMIT)?;
             Ok((settings, latest, source_map))
         })
         .await?;
@@ -999,6 +1019,7 @@ async fn load_dht_status_payload(state: &AppState) -> Result<DhtStatusResponse, 
         settings,
         presets: dht::PRESETS,
         stats: state.dht.status(),
+        history: state.dht.history(),
         latest,
     })
 }
@@ -1105,6 +1126,43 @@ pub fn to_detail_dto(
         created_at: rec.created_at,
         updated_at: rec.updated_at,
     }
+}
+
+fn parse_opt_fresh_window(raw: Option<&str>) -> Result<Option<i64>, ApiError> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    torrents::parse_fresh_window(val).map(Some).ok_or_else(|| {
+        ApiError::bad_request(format!(
+            "invalid fresh window {val:?}: expected one of 1h, 6h, 24h, 7d"
+        ))
+    })
+}
+
+fn parse_page_param(raw: Option<&str>) -> Result<usize, ApiError> {
+    Ok(raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|_| ApiError::bad_request("invalid page"))
+        })
+        .transpose()?
+        .unwrap_or(1)
+        .max(1))
+}
+
+fn parse_limit_param(raw: Option<&str>) -> Result<usize, ApiError> {
+    Ok(raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|_| ApiError::bad_request("invalid limit"))
+        })
+        .transpose()?
+        .unwrap_or(DEFAULT_TORRENTS_LIMIT)
+        .clamp(1, MAX_TORRENTS_LIMIT))
 }
 
 fn parse_csv_u32(raw: Option<&str>) -> Result<Vec<u32>, ApiError> {

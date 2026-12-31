@@ -1,5 +1,6 @@
 export type Route =
   | { name: 'index' }
+  | { name: 'fresh' }
   | { name: 'torrent'; id: number }
   | { name: 'dht' }
   | { name: 'admin'; tab: 'sources' | 'keys' | 'storage' | 'security' }
@@ -19,6 +20,9 @@ function parseLocation(): { route: Route; path: string; search: string } {
   }
   if (path === '/dht') {
     return { route: { name: 'dht' }, path, search };
+  }
+  if (path === '/fresh' || path === '/fresh/') {
+    return { route: { name: 'fresh' }, path, search };
   }
   if (path === '/admin' || path.startsWith('/admin/')) {
     const seg = path.slice('/admin/'.length).split('/')[0] || params.get('tab') || 'sources';
@@ -63,7 +67,7 @@ export function initRouter(): () => void {
   };
 }
 
-export function navigate(to: string, opts?: { replace?: boolean }): void {
+export function navigate(to: string, opts?: { replace?: boolean; state?: unknown }): void {
   if (typeof window === 'undefined') return;
   const current = window.location.pathname + window.location.search;
   if (current === to) {
@@ -74,9 +78,9 @@ export function navigate(to: string, opts?: { replace?: boolean }): void {
     return;
   }
   if (opts?.replace) {
-    window.history.replaceState(null, '', to);
+    window.history.replaceState(opts?.state ?? null, '', to);
   } else {
-    window.history.pushState(null, '', to);
+    window.history.pushState(opts?.state ?? null, '', to);
   }
   const next = parseLocation();
   router.route = next.route;

@@ -33,6 +33,11 @@
   let meta = $state<MetaResponse | null>(null);
   let dhtStats = $state<DhtStatsSnapshot | null>(null);
   let bootError = $state<string | null>(null);
+  let indexView = $state<ReturnType<typeof IndexView>>();
+  let metaRequest: { controller: AbortController; background: boolean } | null = null;
+  let lastMetaRead = 0;
+  const refreshInterval = 60_000;
+  const minRefreshGap = 10_000;
 
   const modern = $derived(isModernTheme(themeState.current));
   const enabledSources = $derived(
@@ -46,7 +51,8 @@
 
   const currentSearchParams = $derived(new URLSearchParams(router.search));
   const isFreshActive = $derived(
-    router.route.name === 'index' && currentSearchParams.get('sort') === 'age',
+    router.route.name === 'fresh' ||
+      (router.route.name === 'torrent' && window.history.state?.returnTo?.startsWith('/fresh')),
   );
   const activeCategoryParam = $derived(
     router.route.name === 'index' ? (currentSearchParams.get('category') || '') : '',
@@ -64,24 +70,41 @@
 
   async function loadMetaAndDht() {
     if (!canReadUi()) return;
+    await Promise.all([refreshMeta(), loadDhtStats()]);
+  }
+
+  async function loadDhtStats() {
+    // DhtView supplies the initial snapshot and subsequent stream updates itself.
+    if (router.route.name === 'dht') return;
     try {
-      const [m, d] = await Promise.all([
-        apiFetch<MetaResponse>('/api/v1/meta', { skipAuthRedirect: true }),
-        apiFetch<DhtStatusResponse>('/api/v1/dht/status', { skipAuthRedirect: true }),
-      ]);
-      meta = m;
+      const d = await apiFetch<DhtStatusResponse>('/api/v1/dht/status', { skipAuthRedirect: true });
       dhtStats = d.stats;
     } catch {
       // Non-fatal: individual views report errors directly.
     }
   }
 
-  async function refreshMeta() {
-    if (!canReadUi()) return;
+  function cancelMetaRefresh() {
+    metaRequest?.controller.abort();
+    metaRequest = null;
+  }
+
+  async function refreshMeta(background = false) {
+    if (!canReadUi() || (background && metaRequest)) return;
+    cancelMetaRefresh();
+    const controller = new AbortController();
+    metaRequest = { controller, background };
+    lastMetaRead = Date.now();
     try {
-      meta = await apiFetch<MetaResponse>('/api/v1/meta', { skipAuthRedirect: true });
+      const next = await apiFetch<MetaResponse>('/api/v1/meta?include_dht=true', {
+        signal: controller.signal,
+        skipAuthRedirect: true,
+      });
+      if (!controller.signal.aborted && (!background || !document.hidden)) meta = next;
     } catch {
       // Keep last known meta snapshot.
+    } finally {
+      if (metaRequest?.controller === controller) metaRequest = null;
     }
   }
 
@@ -128,6 +151,7 @@
       // Proceed to clear client state.
     }
     clearSession('Signed out.');
+    cancelMetaRefresh();
     meta = null;
     navigate(authState.publicUi ? '/' : '/login', { replace: true });
     pushToast('Signed out', 'info');
@@ -145,8 +169,39 @@
 
   onMount(() => {
     const unbind = initRouter();
+    let timer: number | undefined;
+
+    function refreshVisible() {
+      if (document.hidden || !indexView || !canReadUi()) return;
+      indexView.refreshLocal(minRefreshGap);
+      if (Date.now() - lastMetaRead >= minRefreshGap) void refreshMeta(true);
+    }
+
+    function pauseRefresh() {
+      if (timer !== undefined) window.clearInterval(timer);
+      timer = undefined;
+      if (metaRequest?.background) cancelMetaRefresh();
+      indexView?.cancelLocalRefresh();
+    }
+
+    function onVisibilityChange() {
+      if (document.hidden) {
+        pauseRefresh();
+      } else if (timer === undefined) {
+        refreshVisible();
+        timer = window.setInterval(refreshVisible, refreshInterval);
+      }
+    }
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    onVisibilityChange();
     void bootstrap();
-    return unbind;
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      pauseRefresh();
+      cancelMetaRefresh();
+      unbind();
+    };
   });
 </script>
 
@@ -163,8 +218,10 @@
     <SetupView onInitialized={() => void loadMetaAndDht()} />
   {:else if router.route.name === 'login'}
     <LoginView onAuthenticated={() => void loadMetaAndDht()} />
-  {:else if router.route.name === 'index'}
-    <IndexView {meta} {dhtStats} />
+  {:else if router.route.name === 'index' || router.route.name === 'fresh'}
+    {#key router.route.name}
+      <IndexView bind:this={indexView} {meta} mode={router.route.name === 'fresh' ? 'fresh' : 'browse'} />
+    {/key}
   {:else if router.route.name === 'torrent'}
     <TorrentDetailView id={router.route.id} {meta} />
   {:else if router.route.name === 'dht'}
@@ -174,24 +231,31 @@
   {/if}
 {/snippet}
 
+<!-- Keep the filter in the render tree even when switching pages or themes. -->
+<svg class="retro-text-filter" width="0" height="0" aria-hidden="true">
+  <defs>
+    <filter id="retro-crisp-text" color-interpolation-filters="sRGB">
+      <feComponentTransfer>
+        <feFuncA type="discrete" tableValues="0 0 1 1 1" />
+      </feComponentTransfer>
+    </filter>
+  </defs>
+</svg>
+
 {#if isAuthPage}
-  <div class="auth-wrap">
-    <div class="auth-theme-corner">
-      <label class="sr-only" for="auth-theme-select">Theme</label>
-      <select
-        id="auth-theme-select"
-        class={modern ? 'ms-theme-select' : 'retro-theme-select'}
-        value={themeState.current}
-        onchange={onThemeChange}
-        aria-label="Select theme"
-      >
-        {#each THEME_OPTIONS as opt (opt.id)}
-          <option value={opt.id}>{opt.label}</option>
-        {/each}
-      </select>
-    </div>
-    {@render mainView()}
+  <div class="auth-theme-corner">
+    <select
+      class={modern ? 'ms-theme-select' : 'retro-theme-select'}
+      value={themeState.current}
+      onchange={onThemeChange}
+      aria-label="Select theme"
+    >
+      {#each THEME_OPTIONS as opt (opt.id)}
+        <option value={opt.id}>{opt.label}</option>
+      {/each}
+    </select>
   </div>
+  {@render mainView()}
 {:else if modern}
   <!-- Modern High-Density Sidebar Shell (modern-dark + modern-light) -->
   <div class="modern-shell">
@@ -205,25 +269,26 @@
       {#if showChrome}
         <a
           href="/"
-          class={['ms-index-btn', (router.route.name === 'index' && !activeCategoryParam) || router.route.name === 'torrent' ? 'active' : '']}
+          class={['ms-index-btn', !isFreshActive && ((router.route.name === 'index' && !activeCategoryParam) || router.route.name === 'torrent') && 'active']}
           onclick={(e) => goNav(e, '/')}
         >
           <Icon name="search" size={14} />
-          <span>Index</span>
+          <span>Browse</span>
+          <span class="ms-count">{formatCompactCount(meta?.counts.total ?? 0)}</span>
         </a>
 
-        <nav class="ms-section ms-cats-desktop" aria-label="Categories">
-          <div class="ms-section-label">Categories</div>
-          <a
-            href="/"
-            class={['ms-item', router.route.name === 'index' && !activeCategoryParam && 'active']}
-            onclick={(e) => goNav(e, '/')}
-          >
-            <Icon name="grid" size={14} />
-            <span>All</span>
-            <span class="ms-count">{formatCompactCount(meta?.counts.non_dht ?? 0)}</span>
-          </a>
+        <a
+          href="/fresh"
+          class={['ms-index-btn', isFreshActive && 'active']}
+          onclick={(e) => goNav(e, '/fresh')}
+        >
+          <Icon name="bolt" size={14} />
+          <span>Fresh</span>
+        </a>
 
+        {#if !isFreshActive}
+        <nav class="ms-section" aria-label="Categories">
+          <div class="ms-section-label">Categories</div>
           {#if meta}
             {#each meta.categories as cat (cat.id)}
               <a
@@ -238,27 +303,17 @@
             {/each}
           {/if}
         </nav>
+        {/if}
 
         <div class="ms-divider"></div>
 
-        <nav class="ms-section" aria-label="System">
+        <nav class="ms-section ms-system" aria-label="System">
           <a
             href="/dht"
             class={['ms-item', router.route.name === 'dht' && 'active']}
             onclick={(e) => goNav(e, '/dht')}
           >
-            <span
-              class={[
-                'led',
-                dhtStats?.running && !dhtStats.sampling_paused_backpressure && 'ok',
-                dhtStats?.running && dhtStats.sampling_paused_backpressure && 'warn',
-                !dhtStats?.running && 'off',
-              ]}
-            ></span>
             <span>DHT Crawler</span>
-            <span class={['ms-live-pill', dhtStats?.running ? 'on' : 'off']}>
-              {dhtStats?.running ? 'LIVE' : 'OFF'}
-            </span>
           </a>
 
           {#if isAdmin()}
@@ -372,7 +427,7 @@
           <div class="retro-nav-tabs">
             <a
               href="/"
-              class={['retro-tab', ((router.route.name === 'index' && !isFreshActive) || router.route.name === 'torrent') && 'active']}
+              class={['retro-tab', !isFreshActive && (router.route.name === 'index' || router.route.name === 'torrent') && 'active']}
               onclick={(e) => goNav(e, '/')}
             >
               <span class="retro-tab-chev">&raquo;</span>
@@ -380,9 +435,9 @@
             </a>
 
             <a
-              href="/?sort=age&dir=desc"
+              href="/fresh"
               class={['retro-tab', isFreshActive && 'active']}
-              onclick={(e) => goNav(e, '/?sort=age&dir=desc')}
+              onclick={(e) => goNav(e, '/fresh')}
             >
               <span class="retro-tab-chev">&raquo;</span>
               <span>FRESH</span>
@@ -394,7 +449,7 @@
               onclick={(e) => goNav(e, '/dht')}
             >
               <span class="retro-tab-chev">&raquo;</span>
-              <span>DHT LIVE</span>
+              <span>DHT</span>
             </a>
 
             <a
@@ -444,7 +499,7 @@
               aria-label="Select theme"
             >
               {#each THEME_OPTIONS as opt (opt.id)}
-                <option value={opt.id}>THEME: {opt.label.toUpperCase()}</option>
+                <option value={opt.id}>{opt.label}</option>
               {/each}
             </select>
           </div>

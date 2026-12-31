@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
@@ -11,11 +12,14 @@ use crate::dht::presets::EffectiveDhtConfig;
 
 const CONNTRACK_WINDOW: Duration = Duration::from_secs(120);
 const RATE_WINDOW: Duration = Duration::from_secs(5);
+const HISTORY_WINDOW_SECS: i64 = 120;
+const HISTORY_CAPACITY: usize = 121;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 
 /// Live snapshot of DHT crawler throughput, backpressure, and router conntrack metrics.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct DhtStatsSnapshot {
+    pub sampled_at: i64,
     pub running: bool,
     pub preset: String,
     pub max_pps: u32,
@@ -35,6 +39,15 @@ pub struct DhtStatsSnapshot {
     pub metadata_timeouts: u64,
 }
 
+/// One second of chart history from an emitted stats snapshot.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct DhtRateSample {
+    pub sampled_at: i64,
+    pub bytes_in_per_sec: f64,
+    pub bytes_out_per_sec: f64,
+    pub packets_per_sec: f64,
+}
+
 /// Real-time events broadcast to `/dht` SSE subscribers.
 #[derive(Debug, Clone)]
 pub enum DhtEvent {
@@ -49,6 +62,7 @@ struct StatsInner {
     bytes_out_total: u64,
     bytes_in_total: u64,
     rate_samples: VecDeque<(Instant, u64, u64, u64)>,
+    history: VecDeque<DhtRateSample>,
     recent_ips: HashMap<IpAddr, Instant>,
     known_nodes: usize,
     fetch_queue_len: usize,
@@ -72,6 +86,7 @@ impl StatsInner {
             bytes_out_total: 0,
             bytes_in_total: 0,
             rate_samples,
+            history: VecDeque::new(),
             recent_ips: HashMap::new(),
             known_nodes: 0,
             fetch_queue_len: 0,
@@ -99,7 +114,7 @@ impl StatsInner {
         }
     }
 
-    fn snapshot_at(&mut self, now: Instant) -> DhtStatsSnapshot {
+    fn snapshot_at(&mut self, now: Instant, sampled_at: i64) -> DhtStatsSnapshot {
         self.prune(now);
         self.rate_samples.push_back((
             now,
@@ -125,6 +140,7 @@ impl StatsInner {
             };
 
         DhtStatsSnapshot {
+            sampled_at,
             running: self.running,
             preset: self.config.preset.clone(),
             max_pps: self.config.max_pps,
@@ -143,6 +159,31 @@ impl StatsInner {
             torrents_blocked: self.torrents_blocked,
             metadata_timeouts: self.metadata_timeouts,
         }
+    }
+
+    fn prune_history(&mut self, now: i64) {
+        let oldest = now.saturating_sub(HISTORY_WINDOW_SECS);
+        while self.history.front().is_some_and(|s| s.sampled_at < oldest) {
+            self.history.pop_front();
+        }
+        // A backwards wall-clock adjustment can leave samples in the future.
+        while self.history.back().is_some_and(|s| s.sampled_at > now) {
+            self.history.pop_back();
+        }
+    }
+
+    fn record_history(&mut self, sample: DhtRateSample) {
+        self.prune_history(sample.sampled_at);
+        if let Some(last) = self.history.back_mut() {
+            if last.sampled_at == sample.sampled_at {
+                *last = sample;
+                return;
+            }
+        }
+        if self.history.len() == HISTORY_CAPACITY {
+            self.history.pop_front();
+        }
+        self.history.push_back(sample);
     }
 }
 
@@ -176,7 +217,7 @@ impl DhtStats {
     }
 
     pub fn emit_stats(&self) -> DhtStatsSnapshot {
-        let snap = self.snapshot();
+        let snap = self.collect_snapshot(true);
         let _ = self.tx.send(DhtEvent::Stats(snap.clone()));
         snap
     }
@@ -268,9 +309,33 @@ impl DhtStats {
     }
 
     pub fn snapshot(&self) -> DhtStatsSnapshot {
+        self.collect_snapshot(false)
+    }
+
+    pub fn history(&self) -> Vec<DhtRateSample> {
+        let Ok(mut guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        guard.prune_history(Utc::now().timestamp());
+        guard.history.iter().copied().collect()
+    }
+
+    fn collect_snapshot(&self, record_history: bool) -> DhtStatsSnapshot {
         match self.inner.lock() {
-            Ok(mut guard) => guard.snapshot_at(Instant::now()),
+            Ok(mut guard) => {
+                let snap = guard.snapshot_at(Instant::now(), Utc::now().timestamp());
+                if record_history {
+                    guard.record_history(DhtRateSample {
+                        sampled_at: snap.sampled_at,
+                        bytes_in_per_sec: snap.bytes_in_per_sec,
+                        bytes_out_per_sec: snap.bytes_out_per_sec,
+                        packets_per_sec: snap.packets_per_sec,
+                    });
+                }
+                snap
+            }
             Err(_) => DhtStatsSnapshot {
+                sampled_at: Utc::now().timestamp(),
                 running: false,
                 preset: "off".to_string(),
                 max_pps: 0,
@@ -316,15 +381,41 @@ mod tests {
 
         assert_eq!(
             inner
-                .snapshot_at(t0 + Duration::from_secs(90))
+                .snapshot_at(t0 + Duration::from_secs(90), 90)
                 .conntrack_estimate_2m,
             2
         );
         assert_eq!(
             inner
-                .snapshot_at(t0 + Duration::from_secs(121))
+                .snapshot_at(t0 + Duration::from_secs(121), 121)
                 .conntrack_estimate_2m,
             1
         );
+    }
+
+    #[test]
+    fn chart_history_keeps_latest_sample_per_second_and_expires_by_age() {
+        let mut inner = StatsInner::new();
+        let sample = |sampled_at, packets_per_sec| DhtRateSample {
+            sampled_at,
+            bytes_in_per_sec: 1.0,
+            bytes_out_per_sec: 2.0,
+            packets_per_sec,
+        };
+
+        for second in 1..=125 {
+            inner.record_history(sample(second, 3.0));
+        }
+        inner.record_history(sample(125, 4.0));
+
+        let seconds: Vec<_> = inner.history.iter().map(|s| s.sampled_at).collect();
+        assert_eq!(seconds, (5..=125).collect::<Vec<_>>());
+        assert_eq!(inner.history.back().unwrap().packets_per_sec, 4.0);
+
+        inner.record_history(sample(245, 5.0));
+        let seconds: Vec<_> = inner.history.iter().map(|s| s.sampled_at).collect();
+        assert_eq!(seconds, vec![125, 245]);
+        inner.prune_history(366);
+        assert!(inner.history.is_empty());
     }
 }

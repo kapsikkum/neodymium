@@ -64,7 +64,7 @@
       <BrandMark size={48} />
       <div>
         <div class="display" style="font-size: 17px; font-weight: 700; letter-spacing: 0.03em">NEODYMIUM</div>
-        <div style="font-size: 12px; opacity: 0.8">Sign in to indexer console</div>
+        <div class="auth-subtitle">Sign in to indexer console</div>
       </div>
     </div>
 

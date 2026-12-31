@@ -55,6 +55,10 @@ nix develop -c cargo build --release
 
 Binary output: `target/release/neodymium`.
 
+### UI development
+
+With the backend running on port 4000, run `nix develop -c pnpm --dir web dev` in another terminal. Open the local URL it prints. The dev server proxies API requests to the backend and applies saved UI edits immediately. Rebuild the frontend and then the Rust binary to embed those edits in a release.
+
 ## CLI Commands
 
 ```text

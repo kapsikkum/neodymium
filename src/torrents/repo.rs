@@ -1,13 +1,15 @@
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::Utc;
-use fjall::Keyspace;
+use fjall::{Iter, Keyspace, Readable};
+use serde::{Deserialize, Serialize};
 use tantivy::{TantivyDocument, Term};
 
 use crate::db::models::TorrentEvent;
 use crate::db::{
-    decode_u64, encode_latest_key, encode_u64, DbError, Keyspaces, SearchFields, Store,
-    TorrentFile, TorrentRecord,
+    decode_latest_key, decode_u64, encode_latest_key, encode_u64, DbError, Keyspaces, SearchFields,
+    Store, TorrentFile, TorrentRecord,
 };
 use crate::taxonomy;
 use crate::torrents::query::{SearchFilters, SortDir, SortField};
@@ -669,17 +671,50 @@ pub fn list_latest(
         matches!(filters.sort, SortField::Relevance | SortField::PublishedAt)
             && filters.dir == SortDir::Desc;
 
-    if is_default_newest_first && scan_non_dht && !scan_dht {
+    if is_default_newest_first {
+        let snapshot = store.database().snapshot();
+        let known_total = if filters.category_ids.is_empty()
+            && filters.source_ids.is_empty()
+            && !filters.names_only
+            && filters.min_size.is_none()
+            && filters.max_size.is_none()
+            && filters.min_seeders.is_none()
+            && filters.max_seeders.is_none()
+            && filters.min_age_secs.is_none()
+            && filters.max_age_secs.is_none()
+        {
+            // The counts, latest keys, and records are inserted in one batch.
+            let count = |key: &str| {
+                decode_meta_u64(snapshot.get(&ks.meta, key.as_bytes())?.as_deref(), key)
+            };
+            let non_dht = count(NON_DHT_COUNT_KEY)?;
+            let dht = if scan_dht { count(DHT_COUNT_KEY)? } else { 0 };
+            Some(usize::try_from(non_dht.saturating_add(dht)).unwrap_or(usize::MAX))
+        } else {
+            None
+        };
+        if let Some(total) = known_total {
+            if filters.limit == 0 || filters.offset >= total {
+                return Ok((matched, total));
+            }
+        }
+
         let mut total = 0usize;
         let end = filters.offset.saturating_add(filters.limit);
-        for guard in ks.latest_non_dht.iter() {
-            let id_bytes = guard.value()?;
-            let id = decode_u64(&id_bytes).ok_or_else(|| {
-                DbError::InvalidRecord("corrupt id bytes in latest_non_dht".to_string())
-            })?;
-            let Some(rec) = get_torrent(store, id)? else {
+        let ids = merge_latest_ids(
+            scan_non_dht.then(|| snapshot.iter(&ks.latest_non_dht)),
+            scan_dht.then(|| snapshot.iter(&ks.latest_dht)),
+        );
+        for id in ids {
+            let id = id?;
+            if known_total.is_some() && total < filters.offset {
+                total += 1;
+                continue;
+            }
+            let Some(raw) = snapshot.get(&ks.torrents, encode_u64(id))? else {
                 continue;
             };
+            let rec = serde_json::from_slice(&raw)?;
             if !filters.matches_record(&rec, false, now) {
                 continue;
             }
@@ -687,8 +722,11 @@ pub fn list_latest(
                 matched.push(rec);
             }
             total += 1;
+            if known_total.is_some() && total >= end {
+                break;
+            }
         }
-        return Ok((matched, total));
+        return Ok((matched, known_total.unwrap_or(total)));
     }
 
     if scan_non_dht {
@@ -706,6 +744,120 @@ pub fn list_latest(
         .take(filters.limit)
         .collect();
     Ok((page, total))
+}
+
+/// Category counts for a Fresh feed window, ignoring category selection and pagination.
+///
+/// `categories` maps taxonomy IDs to counts and includes both child IDs and their rolled-up
+/// parent IDs. Serializes with string keys (`"5000"`), as JSON object keys require.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FreshCounts {
+    pub total: u64,
+    pub categories: BTreeMap<u32, u64>,
+}
+
+/// One page of Fresh feed results plus the window-wide counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreshResult {
+    pub items: Vec<TorrentRecord>,
+    pub total: usize,
+    pub counts: FreshCounts,
+}
+
+/// Lightweight projection used for counting, avoiding full payload retention per window record.
+#[derive(Debug, Deserialize)]
+struct FreshProbe {
+    published_at: i64,
+    category_id: u32,
+}
+
+/// List newest-first local torrents published within the rolling window `[now - window_secs, now]`.
+///
+/// A merged range scan counts every in-window record and only materializes full records for the
+/// requested page. When `include_dht` is false the DHT keyspace is not scanned and DHT records
+/// are excluded from counts and items. `category_ids` filters items, not counts: selecting a
+/// parent includes its children, but selecting a child does not include parent-only records.
+pub fn list_fresh(
+    store: &Store,
+    window_secs: i64,
+    category_ids: &[u32],
+    include_dht: bool,
+    limit: usize,
+    offset: usize,
+    now: i64,
+) -> Result<FreshResult, DbError> {
+    let cutoff = now.saturating_sub(window_secs.max(0));
+    let selected: HashSet<u32> = category_ids.iter().copied().collect();
+    let page_end = offset.saturating_add(limit);
+    let ks = store.keyspaces();
+
+    let snapshot = store.database().snapshot();
+    let first = encode_latest_key(now, 0);
+    let last = encode_latest_key(cutoff, u64::MAX);
+    let ids = merge_latest_ids(
+        Some(snapshot.range(&ks.latest_non_dht, first..=last)),
+        include_dht.then(|| snapshot.range(&ks.latest_dht, first..=last)),
+    );
+
+    let mut counts = FreshCounts::default();
+    let mut items = Vec::new();
+    let mut total = 0usize;
+
+    for id in ids {
+        let Some(raw) = snapshot.get(&ks.torrents, encode_u64(id?))? else {
+            continue;
+        };
+        let probe: FreshProbe = serde_json::from_slice(&raw)?;
+        if !(cutoff..=now).contains(&probe.published_at) {
+            continue;
+        }
+
+        counts.total += 1;
+        let parent = taxonomy::by_id(probe.category_id).and_then(|cat| cat.parent_id);
+        for category in std::iter::once(probe.category_id).chain(parent) {
+            *counts.categories.entry(category).or_default() += 1;
+        }
+
+        if selected.is_empty()
+            || selected.contains(&probe.category_id)
+            || parent.is_some_and(|id| selected.contains(&id))
+        {
+            if total >= offset && total < page_end {
+                items.push(serde_json::from_slice(&raw)?);
+            }
+            total += 1;
+        }
+    }
+
+    Ok(FreshResult {
+        items,
+        total,
+        counts,
+    })
+}
+
+fn merge_latest_ids(
+    non_dht: Option<Iter>,
+    dht: Option<Iter>,
+) -> impl Iterator<Item = Result<u64, DbError>> {
+    let read_key = |guard: fjall::Guard| -> Result<_, DbError> {
+        let key = guard.key()?;
+        let (published_at, id) = decode_latest_key(&key).ok_or_else(|| {
+            DbError::InvalidRecord("corrupt key bytes in latest index".to_string())
+        })?;
+        Ok((Reverse(published_at), id))
+    };
+    let mut non_dht = non_dht.into_iter().flatten().map(read_key).peekable();
+    let mut dht = dht.into_iter().flatten().map(read_key).peekable();
+    std::iter::from_fn(move || {
+        let next = match (non_dht.peek(), dht.peek()) {
+            (None, None) => None,
+            (Some(Ok(local)), Some(Ok(remote))) if remote < local => dht.next(),
+            (_, Some(Err(_))) | (None, Some(_)) => dht.next(),
+            (Some(_), _) => non_dht.next(),
+        };
+        next.map(|key| key.map(|(_, id)| id))
+    })
 }
 
 /// Return `(non_dht_count, dht_count)` from `meta`.
@@ -842,8 +994,12 @@ fn push_event(events: &mut Vec<TorrentEvent>, event: TorrentEvent) {
 }
 
 pub(crate) fn read_meta_u64(meta: &Keyspace, key: &str) -> Result<u64, DbError> {
-    match meta.get(key.as_bytes())? {
-        Some(raw) => decode_u64(&raw)
+    decode_meta_u64(meta.get(key.as_bytes())?.as_deref(), key)
+}
+
+fn decode_meta_u64(raw: Option<&[u8]>, key: &str) -> Result<u64, DbError> {
+    match raw {
+        Some(raw) => decode_u64(raw)
             .ok_or_else(|| DbError::InvalidRecord(format!("invalid u64 for meta key {key:?}"))),
         None => Ok(0),
     }
@@ -1075,6 +1231,94 @@ mod tests {
     }
 
     #[test]
+    fn latest_newest_pages_merge_dht_and_local_with_id_ties() {
+        let (store, _dir) = Store::open_temp().expect("open temp store");
+        let item = |n, ts, is_dht| {
+            let mut item = make_new(
+                sample_hash(n),
+                "Latest item",
+                if is_dht { 1 } else { 2 },
+                is_dht,
+            );
+            item.published_at = ts;
+            item
+        };
+        let records = index_torrents_deferred(
+            &store,
+            vec![
+                item(1, 200, true),
+                item(2, 300, false),
+                item(3, 200, false),
+                item(4, 100, true),
+            ],
+        )
+        .expect("insert latest records");
+
+        for sort in [SortField::Relevance, SortField::PublishedAt] {
+            for (offset, expected) in [
+                (0, vec![records[1].id, records[0].id]),
+                (2, vec![records[2].id, records[3].id]),
+                (4, vec![]),
+            ] {
+                let filters = SearchFilters {
+                    include_dht: true,
+                    sort,
+                    limit: 2,
+                    offset,
+                    ..SearchFilters::default()
+                };
+                let (page, total) = list_latest(&store, &filters).expect("list latest page");
+                assert_eq!(total, 4);
+                assert_eq!(page.iter().map(|rec| rec.id).collect::<Vec<_>>(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn latest_newest_totals_honor_facets_and_explicit_dht_source() {
+        let (store, _dir) = Store::open_temp().expect("open temp store");
+        let mut newest = make_new(sample_hash(1), "Newest DHT", 1, true);
+        newest.published_at += 2;
+        newest.seeders = Some(5);
+        let mut middle = make_new(sample_hash(2), "Middle local", 2, false);
+        middle.published_at += 1;
+        let mut oldest = make_new(sample_hash(3), "Oldest local", 2, false);
+        oldest.seeders = Some(5);
+        let records = index_torrents_deferred(&store, vec![newest, middle, oldest])
+            .expect("insert latest records");
+
+        let filters = SearchFilters {
+            include_dht: true,
+            limit: 1,
+            offset: 1,
+            ..SearchFilters::default()
+        };
+        let (page, total) = list_latest(&store, &filters).expect("unfiltered page");
+        assert_eq!(total, 3);
+        assert_eq!(page, vec![records[1].clone()]);
+
+        let mut filtered = SearchFilters {
+            min_seeders: Some(1),
+            ..filters
+        };
+        let (page, total) = list_latest(&store, &filtered).expect("filtered page");
+        assert_eq!(total, 2);
+        assert_eq!(page, vec![records[2].clone()]);
+        filtered.offset = 0;
+        let (page, total) = list_latest(&store, &filtered).expect("first filtered page");
+        assert_eq!(total, 2);
+        assert_eq!(page, vec![records[0].clone()]);
+
+        let dht_source = SearchFilters {
+            source_ids: vec![1],
+            ..SearchFilters::default()
+        };
+        let (page, total) = list_latest(&store, &dht_source).expect("explicit DHT source");
+        assert_eq!(total, 1);
+        assert_eq!(page, vec![records[0].clone()]);
+    }
+
+    #[test]
     fn record_view_coalesces_events_and_scrape_and_admin_updates_sync_tantivy() {
         let (store, _dir) = Store::open_temp().expect("open temp store");
         let rec = index_torrents(
@@ -1160,6 +1404,105 @@ mod tests {
         )
         .expect("search new name");
         assert_eq!(new_hit.total, 1);
+    }
+
+    #[test]
+    fn fresh_counts_ignore_category_and_paging_but_honor_window_and_dht() {
+        let (store, _dir) = Store::open_temp().expect("open temp store");
+        let now = 1_900_000_000i64;
+
+        let item = |n: u8, cat: u32, ago: i64, is_dht: bool| {
+            let mut t = make_new(sample_hash(n), &format!("Fresh {n}"), 2, is_dht);
+            t.category_id = cat;
+            t.published_at = now - ago;
+            t
+        };
+        // DHT newest, then local items; E outside 24h, F in the future.
+        let items = vec![
+            item(0x61, 5040, 0, true),       // G: DHT TV/HD, inclusive upper bound
+            item(0x62, 5040, 100, false),    // A: TV/HD, 100s ago
+            item(0x63, 2040, 100, true),     // H: DHT Movies/HD, ties A but has a higher ID
+            item(0x64, 5045, 200, false),    // B: TV/UHD, 200s ago
+            item(0x65, 5000, 7_200, false),  // C: TV parent-tagged, 2h ago
+            item(0x66, 2045, 86_400, false), // D: Movies/UHD, inclusive lower bound
+            item(0x67, 5040, 90_000, false), // E: TV/HD, 25h ago
+            item(0x68, 5040, -100, false),   // F: TV/HD, future
+        ];
+        index_torrents(&store, items).expect("seed fresh items");
+
+        // 24h, category=TV (5000), no DHT, first page of 2: newest-first local TV items.
+        let page1 = list_fresh(&store, 86_400, &[5000], false, 2, 0, now).expect("fresh page 1");
+        assert_eq!(page1.total, 3);
+        assert_eq!(
+            page1
+                .items
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Fresh 98", "Fresh 100"]
+        );
+        // Counts ignore category + paging; DHT excluded; E/F excluded by window.
+        assert_eq!(page1.counts.total, 4);
+        assert_eq!(page1.counts.categories.get(&5040), Some(&1));
+        assert_eq!(page1.counts.categories.get(&5045), Some(&1));
+        assert_eq!(page1.counts.categories.get(&5000), Some(&3)); // A + B rolled up + C own
+        assert_eq!(page1.counts.categories.get(&2045), Some(&1));
+        assert_eq!(page1.counts.categories.get(&2000), Some(&1));
+
+        // Second page: same counts, next item.
+        let page2 = list_fresh(&store, 86_400, &[5000], false, 2, 2, now).expect("fresh page 2");
+        assert_eq!(page2.total, 3);
+        assert_eq!(
+            page2
+                .items
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Fresh 101"]
+        );
+        assert_eq!(page2.counts, page1.counts);
+
+        // Child filter excludes parent-only and sibling records, matching its badge count.
+        let child = list_fresh(&store, 86_400, &[5040], false, 10, 0, now).expect("fresh child");
+        assert_eq!(child.total as u64, child.counts.categories[&5040]);
+        assert_eq!(child.items.len(), 1);
+        assert_eq!(child.items[0].name, "Fresh 98");
+        assert_eq!(child.counts, page1.counts);
+
+        // 1h window drops the 2h/24h items from items and counts alike.
+        let hour = list_fresh(&store, 3_600, &[], false, 10, 0, now).expect("fresh 1h");
+        assert_eq!(hour.total, 2);
+        assert_eq!(hour.counts.total, 2);
+        assert_eq!(hour.counts.categories.get(&5000), Some(&2));
+
+        // include_dht=true merges DHT newest-first and adds them to counts.
+        let with_dht = list_fresh(&store, 86_400, &[], true, 10, 0, now).expect("fresh with dht");
+        assert_eq!(with_dht.total, 6);
+        assert_eq!(
+            with_dht
+                .items
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "Fresh 97",
+                "Fresh 98",
+                "Fresh 99",
+                "Fresh 100",
+                "Fresh 101",
+                "Fresh 102"
+            ]
+        );
+        assert_eq!(with_dht.counts.total, 6);
+        assert_eq!(with_dht.counts.categories.get(&5040), Some(&2)); // G + A
+        assert_eq!(with_dht.counts.categories.get(&5000), Some(&4)); // G + A + B + C
+        assert_eq!(with_dht.counts.categories.get(&2000), Some(&2)); // H + D
+
+        // 7d window admits the 25h item (still not the future one).
+        let week = list_fresh(&store, 604_800, &[], false, 10, 0, now).expect("fresh 7d");
+        assert_eq!(week.total, 5);
+        assert_eq!(week.counts.total, 5);
+        assert_eq!(week.counts.categories.get(&5040), Some(&2)); // A + E
     }
 
     #[test]

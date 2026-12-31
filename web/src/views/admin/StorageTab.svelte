@@ -297,7 +297,7 @@
         <span>{reindexing ? 'Rebuilding' : 'Rebuild Tantivy Index'}</span>
       </button>
       {#if reindexResult !== null}
-        <span class="mono muted" style="font-size: 12px">
+        <span class="mono muted" style="font-size: 13px; font-weight: 600">
           Reindexed {formatNumber(reindexResult)} documents
         </span>
       {/if}
@@ -340,7 +340,7 @@
   }
 
   .file-input {
-    font-size: 12px;
+    font-size: 13px;
     color: var(--text-secondary);
   }
 

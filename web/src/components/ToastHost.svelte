@@ -7,14 +7,6 @@
   <div class="toast-stack" aria-live="polite">
     {#each toastState.items as item (item.id)}
       <div class="toast toast-{item.tone}" role="status">
-        <span
-          class={[
-            'led',
-            item.tone === 'ok' && 'ok',
-            item.tone === 'error' && 'error',
-            item.tone === 'info' && 'active',
-          ]}
-        ></span>
         <span class="toast-text">{item.text}</span>
         <button
           type="button"
@@ -51,7 +43,7 @@
     border-radius: var(--radius-sm);
     box-shadow: var(--inset-shadow);
     color: var(--text-primary);
-    font-size: 12px;
+    font-size: 14px;
   }
 
   .toast-error {
@@ -65,6 +57,7 @@
   .toast-text {
     flex: 1;
     min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .toast-close {

@@ -15,6 +15,7 @@
   let customBannedKeywords = $state('');
 
   let loading = $state(true);
+  let loaded = $state(false);
   let saving = $state(false);
   let error = $state<string | null>(null);
 
@@ -35,6 +36,7 @@
       globalProxy = dto.global_proxy;
       defaultFlaresolverr = dto.default_flaresolverr_url;
       customBannedKeywords = dto.custom_banned_keywords;
+      loaded = true;
     } catch (err) {
       error = err instanceof ApiError ? err.message : 'Failed to load settings';
     } finally {
@@ -127,6 +129,13 @@
 
     {#if loading}
       <div class="muted">Loading settings</div>
+    {:else if !loaded}
+      <div class="muted">
+        Settings unavailable
+        <button type="button" class="btn btn-sm" onclick={() => void loadSettings()}>
+          Retry
+        </button>
+      </div>
     {:else}
       <form class="form-stack" onsubmit={saveSettings}>
         <div class="toggle-group">
@@ -244,7 +253,7 @@
         </div>
       </div>
 
-      <div class="muted" style="font-size: 12px">
+      <div class="muted" style="font-size: 13px; font-weight: 600">
         Changing the password ends the active browser session and redirects to sign in.
       </div>
 
@@ -275,6 +284,25 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-2);
+  }
+
+  .toggle-group .checkbox-row {
+    align-items: flex-start;
+    min-width: 0;
+  }
+
+  .toggle-group .checkbox-row input {
+    flex-shrink: 0;
+  }
+
+  .toggle-group .checkbox-row span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .toggle-group .checkbox-row code {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .field-grid {

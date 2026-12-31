@@ -260,9 +260,10 @@ fields:
                     <button
                       type="button"
                       class={['toggle-chip mono', site.enabled && 'on']}
+                      aria-pressed={site.enabled}
+                      aria-label={`${site.name}: ${site.enabled ? 'enabled' : 'disabled'}`}
                       onclick={() => toggleEnabled(site)}
                     >
-                      <span class={['led', site.enabled ? 'ok' : 'off']}></span>
                       <span>{site.enabled ? 'on' : 'off'}</span>
                     </button>
                   </td>
@@ -270,11 +271,13 @@ fields:
                     <button
                       type="button"
                       class="site-link"
+                      aria-label={`Edit ${site.name} YAML`}
                       onclick={() => openEdit(site)}
                     >
-                      {site.name}
+                      <Icon name="edit" size={14} />
+                      <span>{site.name}</span>
                     </button>
-                    <span class="mono muted" style="font-size: 11px; margin-left: 6px">{site.slug}</span>
+                    <span class="mono muted" style="font-size: 12px; font-weight: 600; margin-left: 6px">{site.slug}</span>
                   </td>
                   <td class="hide-sm">
                     <span class="tag mono">{site.definition.format}</span>
@@ -293,20 +296,12 @@ fields:
                         <span class="tag tag-warn mono">flaresolverr</span>
                       {/if}
                       {#if !site.definition.network.proxy && !site.definition.network.flaresolverr?.enabled}
-                        <span class="muted mono" style="font-size: 11px">direct</span>
+                        <span class="muted mono" style="font-size: 12px">direct</span>
                       {/if}
                     </div>
                   </td>
                   <td class="right">
                     <div class="btn-row" style="justify-content: flex-end">
-                      <button
-                        type="button"
-                        class="btn btn-sm btn-icon"
-                        title="Edit YAML"
-                        onclick={() => openEdit(site)}
-                      >
-                        <Icon name="edit" size={14} />
-                      </button>
                       <button
                         type="button"
                         class="btn btn-sm btn-icon btn-danger"
@@ -335,7 +330,7 @@ fields:
           <div class="btn-row">
             <button type="button" class="btn btn-sm" onclick={() => (deleteConfirmSlug = null)}>Cancel</button>
             <button type="button" class="btn btn-sm btn-danger" onclick={() => deleteSite(deleteConfirmSlug!)}>
-              Confirm
+              {sites.find((s) => s.slug === deleteConfirmSlug)?.is_builtin ? 'Reset built-in' : 'Delete site'}
             </button>
           </div>
         </div>
@@ -388,7 +383,13 @@ fields:
         </div>
 
         <div class="test-runner">
-          <div class="test-bar">
+          <form
+            class="test-bar"
+            onsubmit={(e) => {
+              e.preventDefault();
+              void runDryTest();
+            }}
+          >
             <input
               class="input input-sm mono"
               style="max-width: 260px"
@@ -397,17 +398,16 @@ fields:
               aria-label="Dry-run test query"
               bind:value={testQuery}
             />
-            <button type="button" class="btn btn-sm" disabled={testing} onclick={runDryTest}>
+            <button type="submit" class="btn btn-sm" disabled={testing}>
               <Icon name="bolt" size={14} />
-              <span>{testing ? 'Testing' : 'Run Live Test Query'}</span>
+              <span>{testing ? 'Testing' : 'Run Test Query'}</span>
             </button>
-          </div>
+          </form>
 
           {#if testResult}
             <div class="test-output">
               <div class="test-summary mono">
-                <span class={['led', testResult.ok ? 'ok' : 'error']}></span>
-                <span>{testResult.ok ? 'ok' : 'failed'}</span>
+                <span class={testResult.ok ? 'test-ok' : 'test-err'}>{testResult.ok ? 'ok' : 'failed'}</span>
                 <span class="muted">·</span>
                 <span>{testResult.latency_ms}ms</span>
                 <span class="muted">·</span>
@@ -443,10 +443,10 @@ fields:
                       <tbody>
                         {#each testResult.sample as row (row.magnet_hash + row.name)}
                           <tr>
-                            <td style="font-size: 12px">{row.name}</td>
+                            <td style="font-size: 13px">{row.name}</td>
                             <td><span class="tag">{row.category}</span></td>
-                            <td class="right mono" style="font-size: 12px">{formatBytes(row.size_in_bytes)}</td>
-                            <td class="right mono" style="font-size: 12px">
+                            <td class="right mono" style="font-size: 13px">{formatBytes(row.size_in_bytes)}</td>
+                            <td class="right mono" style="font-size: 13px">
                               {row.seeders ?? '—'}/{row.leechers ?? '—'}
                             </td>
                           </tr>
@@ -487,7 +487,8 @@ fields:
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     background: var(--bg-input);
-    font-size: 11px;
+    font-size: 13px;
+    font-weight: 600;
     cursor: pointer;
     color: var(--text-muted);
   }
@@ -498,11 +499,15 @@ fields:
   }
 
   .site-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     border: 0;
     background: transparent;
     padding: 0;
     color: var(--text-primary);
-    font-weight: 500;
+    font-size: 13px;
+    font-weight: 600;
     cursor: pointer;
   }
 
@@ -525,7 +530,7 @@ fields:
 
   .yaml-box {
     min-height: 280px;
-    font-size: 12px;
+    font-size: 13px;
     tab-size: 2;
   }
 
@@ -562,8 +567,17 @@ fields:
     display: flex;
     align-items: center;
     gap: var(--sp-2);
-    font-size: 12px;
+    font-size: 13px;
+    font-weight: 600;
     flex-wrap: wrap;
+  }
+
+  .test-ok {
+    color: var(--ok);
+  }
+
+  .test-err {
+    color: var(--oxide-strong);
   }
 
   .warnings {
@@ -571,7 +585,7 @@ fields:
     border: 1px solid rgba(212, 160, 36, 0.45);
     background: var(--warn-dim);
     border-radius: var(--radius-sm);
-    font-size: 11px;
+    font-size: 12px;
     color: var(--warn);
   }
 </style>

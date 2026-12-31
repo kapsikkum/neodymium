@@ -132,12 +132,20 @@ export interface TorrentDetailDto {
   updated_at: number;
 }
 
+export type FreshWindow = '1h' | '6h' | '24h' | '7d';
+
+export interface FreshCounts {
+  total: number;
+  categories: Record<string, number>;
+}
+
 export interface TorrentsListResponse {
   items: TorrentSummaryDto[];
   total: number;
   page: number;
   limit: number;
   remote_terms: string[];
+  fresh_counts?: FreshCounts | null;
 }
 
 export interface PatchTorrentRequest {
@@ -192,15 +200,20 @@ export interface DhtPresetInfo {
   note: string;
 }
 
-export interface DhtStatsSnapshot {
+export interface DhtTrafficSample {
+  sampled_at: number;
+  bytes_in_per_sec: number;
+  bytes_out_per_sec: number;
+  packets_per_sec: number;
+}
+
+export interface DhtStatsSnapshot extends Omit<DhtTrafficSample, 'sampled_at'> {
+  sampled_at?: number;
   running: boolean;
   preset: string;
   max_pps: number;
   max_fetches: number;
   packets_sent_total: number;
-  packets_per_sec: number;
-  bytes_out_per_sec: number;
-  bytes_in_per_sec: number;
   conntrack_estimate_2m: number;
   known_nodes: number;
   fetch_queue_len: number;
@@ -216,6 +229,7 @@ export interface DhtStatusResponse {
   settings: DhtSettingsRecord;
   presets: DhtPresetInfo[];
   stats: DhtStatsSnapshot;
+  history?: DhtTrafficSample[];
   latest: TorrentSummaryDto[];
 }
 

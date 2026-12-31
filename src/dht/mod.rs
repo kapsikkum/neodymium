@@ -18,5 +18,5 @@ pub use presets::{
     CUSTOM_MAX_PPS, CUSTOM_MIN_FETCHES, CUSTOM_MIN_PPS, PRESETS,
 };
 pub use runner::DhtRunner;
-pub use stats::{DhtEvent, DhtStats, DhtStatsSnapshot};
+pub use stats::{DhtEvent, DhtRateSample, DhtStats, DhtStatsSnapshot};
 pub use table::{NodeEntry, NodeTable, MAX_NODES};

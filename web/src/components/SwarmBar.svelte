@@ -41,7 +41,8 @@
   }
 
   .swarm-nums {
-    font-size: 12px;
+    font-size: 13px;
+    font-weight: 700;
     line-height: 1;
     font-variant-numeric: tabular-nums;
     display: inline-flex;
@@ -52,7 +53,6 @@
 
   .seed {
     color: var(--se-color);
-    font-weight: 500;
   }
 
   .sep {

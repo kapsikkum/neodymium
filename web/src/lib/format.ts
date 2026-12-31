@@ -182,13 +182,15 @@ export function sceneBadge(categoryId: number, categoryName: string): SceneBadge
 }
 
 export function shortSourceCode(slug: string, name?: string): string {
-  const s = slug.toLowerCase();
+  const s = (slug || name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
   if (s === 'thepiratebay' || s === 'tpb') return 'TPB';
   if (s === 'nyaa' || s === 'nyaasi') return 'NYAA';
   if (s === 'yts') return 'YTS';
   if (s === 'eztv') return 'EZTV';
   if (s === 'audiobookbay' || s === 'abb') return 'ABB';
+  if (s === 'torrentdownloads') return 'TD';
+  if (s === 'sukebei') return 'SUK';
   if (s === 'ox' || s === 'ext' || s === 'oxtorrent') return 'OX';
   if (s === 'dht') return 'DHT';
-  return (slug || name || 'SRC').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6) || 'SRC';
+  return s.toUpperCase().slice(0, 6) || 'SRC';
 }
