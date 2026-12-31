@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use axum::extract::{Path, RawQuery, State};
 use axum::http::HeaderMap;
@@ -7,7 +8,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 
 use crate::auth::{self, ApiScope};
-use crate::db::TorrentRecord;
+use crate::db::{SourceSummary, TorrentRecord};
 use crate::taxonomy;
 use crate::torrents::{self, ParsedQuery, SearchFilters, SortDir, SortField};
 use crate::web::error::ApiError;
@@ -61,7 +62,7 @@ pub async fn get_latest(
         .store
         .blocking(move |s| {
             let (items, _) = torrents::list_latest(&s, &filters)?;
-            let sources = load_source_name_map(&s)?;
+            let sources = s.source_lookup_cached()?;
             Ok((items, sources))
         })
         .await?;
@@ -101,7 +102,7 @@ pub async fn get_search(
         .store
         .blocking(move |s| {
             let res = torrents::search_torrents(&s, &parsed, &filters)?;
-            let sources = load_source_name_map(&s)?;
+            let sources = s.source_lookup_cached()?;
             Ok((res.items, sources))
         })
         .await?;
@@ -121,8 +122,9 @@ async fn enforce_json_api_auth(
 ) -> Result<(), ApiError> {
     let require_key = state
         .store
-        .blocking(|s| Ok(s.get_app_setting("require_json_api_key")?.as_deref() != Some("false")))
-        .await?;
+        .get_app_setting("require_json_api_key")?
+        .as_deref()
+        != Some("false");
 
     if !require_key {
         return Ok(());
@@ -148,23 +150,16 @@ async fn enforce_json_api_auth(
     Err(ApiError::unauthorized("invalid or missing API key"))
 }
 
-fn load_source_name_map(
-    store: &crate::db::Store,
-) -> Result<HashMap<u64, String>, crate::db::DbError> {
-    Ok(store
-        .list_sources()?
-        .into_iter()
-        .map(|s| (s.id, s.name))
-        .collect())
-}
-
-fn to_magnetissimo(rec: TorrentRecord, sources: &HashMap<u64, String>) -> MagnetissimoTorrent {
+fn to_magnetissimo(
+    rec: TorrentRecord,
+    sources: &Arc<HashMap<u64, SourceSummary>>,
+) -> MagnetissimoTorrent {
     let category = taxonomy::by_id(rec.category_id)
         .map(|c| c.name)
         .unwrap_or("Other");
     let source = sources
         .get(&rec.source_id)
-        .cloned()
+        .map(|s| s.name.clone())
         .unwrap_or_else(|| "Unknown".to_string());
     let published_at = DateTime::<Utc>::from_timestamp(rec.published_at, 0)
         .unwrap_or_else(Utc::now)

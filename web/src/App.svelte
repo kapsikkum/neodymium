@@ -19,25 +19,73 @@
   import type {
     AuthStatusResponse,
     DhtStatsSnapshot,
-    DhtStatusResponse,
     MetaResponse,
     ThemeId,
   } from './lib/types';
-  import AdminView from './views/AdminView.svelte';
-  import DhtView from './views/DhtView.svelte';
+  import type AdminViewType from './views/AdminView.svelte';
+  import type DhtViewType from './views/DhtView.svelte';
   import IndexView from './views/IndexView.svelte';
-  import LoginView from './views/LoginView.svelte';
-  import SetupView from './views/SetupView.svelte';
-  import TorrentDetailView from './views/TorrentDetailView.svelte';
+  import type LoginViewType from './views/LoginView.svelte';
+  import type SetupViewType from './views/SetupView.svelte';
+  import type TorrentDetailViewType from './views/TorrentDetailView.svelte';
+
+  type LazyRouteKey = 'setup' | 'login' | 'torrent' | 'dht' | 'admin';
+
+  interface LazyViews {
+    setup?: typeof SetupViewType;
+    login?: typeof LoginViewType;
+    torrent?: typeof TorrentDetailViewType;
+    dht?: typeof DhtViewType;
+    admin?: typeof AdminViewType;
+  }
+
+  type DhtBannerStats = Pick<DhtStatsSnapshot, 'known_nodes' | 'conntrack_estimate_2m' | 'running'> & {
+    enabled?: boolean;
+  };
 
   let meta = $state<MetaResponse | null>(null);
-  let dhtStats = $state<DhtStatsSnapshot | null>(null);
+  let dhtStats = $state<DhtBannerStats | null>(null);
   let bootError = $state<string | null>(null);
   let indexView = $state<ReturnType<typeof IndexView>>();
   let metaRequest: { controller: AbortController; background: boolean } | null = null;
   let lastMetaRead = 0;
   const refreshInterval = 60_000;
   const minRefreshGap = 10_000;
+
+  const loadedViews = $state<LazyViews>({});
+  const viewErrors = $state<Partial<Record<LazyRouteKey, string>>>({});
+  const pendingViews = new Set<LazyRouteKey>();
+
+  const viewLoaders: Record<LazyRouteKey, () => Promise<{ default: LazyViews[LazyRouteKey] }>> = {
+    setup: () => import('./views/SetupView.svelte'),
+    login: () => import('./views/LoginView.svelte'),
+    torrent: () => import('./views/TorrentDetailView.svelte'),
+    dht: () => import('./views/DhtView.svelte'),
+    admin: () => import('./views/AdminView.svelte'),
+  };
+
+  function ensureView(key: LazyRouteKey) {
+    if (loadedViews[key] || pendingViews.has(key)) return;
+    pendingViews.add(key);
+    viewErrors[key] = undefined;
+    viewLoaders[key]()
+      .then((mod) => {
+        (loadedViews as Record<LazyRouteKey, unknown>)[key] = mod.default;
+      })
+      .catch(() => {
+        viewErrors[key] = 'Failed to load view';
+      })
+      .finally(() => {
+        pendingViews.delete(key);
+      });
+  }
+
+  $effect(() => {
+    const name = router.route.name;
+    if (name === 'setup' || name === 'login' || name === 'torrent' || name === 'dht' || name === 'admin') {
+      ensureView(name);
+    }
+  });
 
   const modern = $derived(isModernTheme(themeState.current));
   const enabledSources = $derived(
@@ -70,18 +118,7 @@
 
   async function loadMetaAndDht() {
     if (!canReadUi()) return;
-    await Promise.all([refreshMeta(), loadDhtStats()]);
-  }
-
-  async function loadDhtStats() {
-    // DhtView supplies the initial snapshot and subsequent stream updates itself.
-    if (router.route.name === 'dht') return;
-    try {
-      const d = await apiFetch<DhtStatusResponse>('/api/v1/dht/status', { skipAuthRedirect: true });
-      dhtStats = d.stats;
-    } catch {
-      // Non-fatal: individual views report errors directly.
-    }
+    await refreshMeta();
   }
 
   function cancelMetaRefresh() {
@@ -100,7 +137,18 @@
         signal: controller.signal,
         skipAuthRedirect: true,
       });
-      if (!controller.signal.aborted && (!background || !document.hidden)) meta = next;
+      if (!controller.signal.aborted && (!background || !document.hidden)) {
+        meta = next;
+        if (next.dht) {
+          dhtStats = {
+            ...dhtStats,
+            enabled: next.dht.enabled,
+            running: next.dht.running,
+            known_nodes: next.dht.known_nodes,
+            conntrack_estimate_2m: next.dht.conntrack_estimate_2m,
+          };
+        }
+      }
     } catch {
       // Keep last known meta snapshot.
     } finally {
@@ -224,19 +272,69 @@
       <button type="button" class="btn btn-sm" onclick={bootstrap}>Retry</button>
     </div>
   {:else if router.route.name === 'setup'}
-    <SetupView onInitialized={() => void loadMetaAndDht()} />
+    {#if loadedViews.setup}
+      <loadedViews.setup onInitialized={() => void loadMetaAndDht()} />
+    {:else if viewErrors.setup}
+      <div class="alert alert-error" role="alert">
+        <Icon name="alert-triangle" size={16} />
+        <span>{viewErrors.setup}</span>
+        <button type="button" class="btn btn-sm" onclick={() => ensureView('setup')}>Retry</button>
+      </div>
+    {:else}
+      <div class="panel"><div class="panel-body muted">Loading view...</div></div>
+    {/if}
   {:else if router.route.name === 'login'}
-    <LoginView onAuthenticated={() => void loadMetaAndDht()} />
+    {#if loadedViews.login}
+      <loadedViews.login onAuthenticated={() => void loadMetaAndDht()} />
+    {:else if viewErrors.login}
+      <div class="alert alert-error" role="alert">
+        <Icon name="alert-triangle" size={16} />
+        <span>{viewErrors.login}</span>
+        <button type="button" class="btn btn-sm" onclick={() => ensureView('login')}>Retry</button>
+      </div>
+    {:else}
+      <div class="panel"><div class="panel-body muted">Loading view...</div></div>
+    {/if}
   {:else if router.route.name === 'index' || router.route.name === 'fresh'}
     {#key router.route.name}
       <IndexView bind:this={indexView} {meta} mode={router.route.name === 'fresh' ? 'fresh' : 'browse'} />
     {/key}
   {:else if router.route.name === 'torrent'}
-    <TorrentDetailView id={router.route.id} {meta} />
+    {#if loadedViews.torrent}
+      <loadedViews.torrent id={router.route.id} {meta} />
+    {:else if viewErrors.torrent}
+      <div class="alert alert-error" role="alert">
+        <Icon name="alert-triangle" size={16} />
+        <span>{viewErrors.torrent}</span>
+        <button type="button" class="btn btn-sm" onclick={() => ensureView('torrent')}>Retry</button>
+      </div>
+    {:else}
+      <div class="panel"><div class="panel-body muted">Loading torrent dossier...</div></div>
+    {/if}
   {:else if router.route.name === 'dht'}
-    <DhtView onStats={(s) => (dhtStats = s)} />
+    {#if loadedViews.dht}
+      <loadedViews.dht onStats={(s) => (dhtStats = s)} />
+    {:else if viewErrors.dht}
+      <div class="alert alert-error" role="alert">
+        <Icon name="alert-triangle" size={16} />
+        <span>{viewErrors.dht}</span>
+        <button type="button" class="btn btn-sm" onclick={() => ensureView('dht')}>Retry</button>
+      </div>
+    {:else}
+      <div class="panel"><div class="panel-body muted">Loading DHT telemetry...</div></div>
+    {/if}
   {:else if router.route.name === 'admin'}
-    <AdminView tab={router.route.tab} onSourcesChanged={() => void refreshMeta()} />
+    {#if loadedViews.admin}
+      <loadedViews.admin tab={router.route.tab} onSourcesChanged={() => void refreshMeta()} />
+    {:else if viewErrors.admin}
+      <div class="alert alert-error" role="alert">
+        <Icon name="alert-triangle" size={16} />
+        <span>{viewErrors.admin}</span>
+        <button type="button" class="btn btn-sm" onclick={() => ensureView('admin')}>Retry</button>
+      </div>
+    {:else}
+      <div class="panel"><div class="panel-body muted">Loading admin console...</div></div>
+    {/if}
   {/if}
 {/snippet}
 

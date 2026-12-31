@@ -201,6 +201,20 @@ pub fn classify_torrent(
 }
 
 fn is_blocked(name: &str, files: &[TorrentFile], custom_banned_keywords: &[String]) -> bool {
+    let normalized_custom: Vec<(String, String)> = custom_banned_keywords
+        .iter()
+        .filter_map(|kw| {
+            let trimmed = kw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let kw_lower = trimmed.to_ascii_lowercase();
+            let kw_norm = normalize_for_safety(&kw_lower);
+            Some((kw_lower, kw_norm))
+        })
+        .collect();
+    let pat = patterns();
+
     let check_text = |text: &str| -> bool {
         let lower = text.to_ascii_lowercase();
         let normalized = normalize_for_safety(&lower);
@@ -210,21 +224,14 @@ fn is_blocked(name: &str, files: &[TorrentFile], custom_banned_keywords: &[Strin
         {
             return true;
         }
-        let pat = patterns();
         if pat.banned_word_tokens.is_match(&normalized)
             || pat.banned_age_sexual.is_match(&normalized)
             || pat.banned_age_sexual.is_match(&lower)
         {
             return true;
         }
-        custom_banned_keywords.iter().any(|kw| {
-            let trimmed = kw.trim();
-            if trimmed.is_empty() {
-                return false;
-            }
-            let kw_lower = trimmed.to_ascii_lowercase();
-            let kw_norm = normalize_for_safety(&kw_lower);
-            lower.contains(&kw_lower) || (!kw_norm.is_empty() && normalized.contains(&kw_norm))
+        normalized_custom.iter().any(|(kw_lower, kw_norm)| {
+            lower.contains(kw_lower) || (!kw_norm.is_empty() && normalized.contains(kw_norm))
         })
     };
 
@@ -441,45 +448,50 @@ impl ExtensionWeights {
     }
 
     fn add_path(&mut self, path: &str, size: u64) {
-        let Some(ext) = path
-            .rsplit_once('.')
-            .map(|(_, e)| e.trim().to_ascii_lowercase())
-        else {
+        let Some((_, ext)) = path.rsplit_once('.') else {
             return;
         };
-        match ext.as_str() {
-            "mkv" | "mp4" | "avi" | "mov" | "wmv" | "m4v" | "mpg" | "mpeg" | "ts" | "m2ts"
-            | "webm" | "flv" | "vob" | "ogv" => self.video = self.video.saturating_add(size),
-            "flac" | "ape" | "wv" | "alac" | "wav" | "aiff" | "dsf" | "dff" => {
-                self.audio_lossless = self.audio_lossless.saturating_add(size)
-            }
-            "mp3" | "aac" | "ogg" | "opus" | "wma" | "m4a" => {
-                self.audio_mp3 = self.audio_mp3.saturating_add(size)
-            }
-            "m4b" | "aa" | "aax" => self.audiobook = self.audiobook.saturating_add(size),
-            "epub" | "mobi" | "azw" | "azw3" | "fb2" | "djvu" | "lit" => {
-                self.ebook = self.ebook.saturating_add(size)
-            }
-            "cbr" | "cbz" | "cb7" => self.comics = self.comics.saturating_add(size),
-            "pdf" => self.pdf = self.pdf.saturating_add(size),
-            "exe" | "msi" | "deb" | "rpm" | "appimage" => {
-                self.pc_exec = self.pc_exec.saturating_add(size)
-            }
-            "dmg" | "pkg" => self.mac = self.mac.saturating_add(size),
-            "apk" => self.android = self.android.saturating_add(size),
-            "ipa" => self.ios = self.ios.saturating_add(size),
-            "iso" | "img" | "bin" | "cue" | "nrg" | "mdf" => {
-                self.iso = self.iso.saturating_add(size)
-            }
-            "zip" | "rar" | "7z" | "tar" | "gz" | "xz" => {
-                self.archive = self.archive.saturating_add(size)
-            }
-            "nsp" | "xci" | "cia" | "3ds" | "nds" | "wbfs" | "gcz" | "rvz" | "pbp" | "cso"
-            | "vpk" => self.console = self.console.saturating_add(size),
-            "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "tiff" => {
-                self.images = self.images.saturating_add(size)
-            }
-            _ => {}
+        let ext = ext.trim();
+        if ext.is_empty() || ext.len() > 8 {
+            return;
+        }
+        let matches_any =
+            |candidates: &[&str]| candidates.iter().any(|c| ext.eq_ignore_ascii_case(c));
+        if matches_any(&[
+            "mkv", "mp4", "avi", "mov", "wmv", "m4v", "mpg", "mpeg", "ts", "m2ts", "webm", "flv",
+            "vob", "ogv",
+        ]) {
+            self.video = self.video.saturating_add(size);
+        } else if matches_any(&["flac", "ape", "wv", "alac", "wav", "aiff", "dsf", "dff"]) {
+            self.audio_lossless = self.audio_lossless.saturating_add(size);
+        } else if matches_any(&["mp3", "aac", "ogg", "opus", "wma", "m4a"]) {
+            self.audio_mp3 = self.audio_mp3.saturating_add(size);
+        } else if matches_any(&["m4b", "aa", "aax"]) {
+            self.audiobook = self.audiobook.saturating_add(size);
+        } else if matches_any(&["epub", "mobi", "azw", "azw3", "fb2", "djvu", "lit"]) {
+            self.ebook = self.ebook.saturating_add(size);
+        } else if matches_any(&["cbr", "cbz", "cb7"]) {
+            self.comics = self.comics.saturating_add(size);
+        } else if ext.eq_ignore_ascii_case("pdf") {
+            self.pdf = self.pdf.saturating_add(size);
+        } else if matches_any(&["exe", "msi", "deb", "rpm", "appimage"]) {
+            self.pc_exec = self.pc_exec.saturating_add(size);
+        } else if matches_any(&["dmg", "pkg"]) {
+            self.mac = self.mac.saturating_add(size);
+        } else if ext.eq_ignore_ascii_case("apk") {
+            self.android = self.android.saturating_add(size);
+        } else if ext.eq_ignore_ascii_case("ipa") {
+            self.ios = self.ios.saturating_add(size);
+        } else if matches_any(&["iso", "img", "bin", "cue", "nrg", "mdf"]) {
+            self.iso = self.iso.saturating_add(size);
+        } else if matches_any(&["zip", "rar", "7z", "tar", "gz", "xz"]) {
+            self.archive = self.archive.saturating_add(size);
+        } else if matches_any(&[
+            "nsp", "xci", "cia", "3ds", "nds", "wbfs", "gcz", "rvz", "pbp", "cso", "vpk",
+        ]) {
+            self.console = self.console.saturating_add(size);
+        } else if matches_any(&["jpg", "jpeg", "png", "gif", "webp", "bmp", "tiff"]) {
+            self.images = self.images.saturating_add(size);
         }
     }
 }

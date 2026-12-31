@@ -134,7 +134,18 @@
   let syntaxOpen = $state(false);
   let wireOpen = $state(true);
 
-  let items = $state<TorrentSummaryDto[]>([]);
+  let items = $state.raw<TorrentSummaryDto[]>([]);
+  const displayRows = $derived(
+    items.map((item) => ({
+      item,
+      badge: sceneBadge(item.category_id, item.category),
+      safeMag: sanitizeMagnetUrl(item.magnet_url),
+    })),
+  );
+  const nowSecs = $derived.by(() => {
+    void items;
+    return Math.floor(Date.now() / 1000);
+  });
   let total = $state(0);
   let loading = $state(false);
   let error = $state<string | null>(null);
@@ -1207,14 +1218,14 @@
                 </td>
               </tr>
             {:else}
-              {#each items as item, idx (item.id)}
+              {#each displayRows as { item, badge, safeMag }, idx (item.id)}
                 <tr
                   class={[idx === activeIndex && 'active-row']}
                   onclick={() => (activeIndex = idx)}
                 >
                   <td>
-                    <span class="scene-badge modern tone-{sceneBadge(item.category_id, item.category).tone}" title="{item.category} ({item.category_id})">
-                      {sceneBadge(item.category_id, item.category).short}
+                    <span class="scene-badge modern tone-{badge.tone}" title="{item.category} ({item.category_id})">
+                      {badge.short}
                     </span>
                   </td>
                   <td class="modern-rel-cell">
@@ -1255,14 +1266,14 @@
                     <SwarmBar seeders={item.seeders} leechers={item.leechers} compact />
                   </td>
                   <td class="right mono muted" style="font-size: 13px; white-space: nowrap">
-                    {formatRelativeAge(item.published_at)}
+                    {formatRelativeAge(item.published_at, nowSecs)}
                   </td>
                   <td class="right">
                     <div class="magnet-actions">
-                      {#if sanitizeMagnetUrl(item.magnet_url)}
+                      {#if safeMag}
                         <a
                           class="icon-action"
-                          href={sanitizeMagnetUrl(item.magnet_url)}
+                          href={safeMag}
                           title="Open magnet link"
                           aria-label="Open magnet link"
                           onclick={(e) => e.stopPropagation()}
@@ -1609,14 +1620,14 @@
                 </td>
               </tr>
             {:else}
-              {#each items as item, idx (item.id)}
+              {#each displayRows as { item, badge, safeMag }, idx (item.id)}
                 <tr
                   class={[idx === activeIndex && 'active-row']}
                   onclick={() => (activeIndex = idx)}
                 >
                   <td class="center">
-                    <span class="scene-badge tone-{sceneBadge(item.category_id, item.category).tone}" title="{item.category} ({item.category_id})">
-                      {sceneBadge(item.category_id, item.category).label}
+                    <span class="scene-badge tone-{badge.tone}" title="{item.category} ({item.category_id})">
+                      {badge.label}
                     </span>
                   </td>
                   <td class="scene-rel-cell">
@@ -1635,7 +1646,7 @@
                         <PixelSkull size={16} />
                       </span>
                     {/if}
-                    {#if isFresh(item.published_at) && !isFreshMode}
+                    {#if isFresh(item.published_at, 86400, nowSecs) && !isFreshMode}
                       <span class="tag-new mono hide-sm">[NEW]</span>
                     {/if}
                     {#if item.is_dht}
@@ -1644,16 +1655,16 @@
                   </td>
                   <td class="right mono muted hide-md"><span class="retro-crisp-text">{item.file_count || 1}</span></td>
                   <td class="center mono hide-sm src-code">{shortSourceCode(item.source_slug, item.source)}</td>
-                  <td class="right mono muted"><span class="retro-crisp-text">{formatRelativeAge(item.published_at)}</span></td>
+                  <td class="right mono muted"><span class="retro-crisp-text">{formatRelativeAge(item.published_at, nowSecs)}</span></td>
                   <td class="right mono size-val"><span class="retro-crisp-text">{formatBytes(item.size_in_bytes)}</span></td>
                   <td class="right se-val" title="Seeders"><span class="retro-crisp-text">{item.seeders !== null ? formatNumber(item.seeders) : '—'}</span></td>
                   <td class="right le-val" title="Leechers"><span class="retro-crisp-text">{item.leechers !== null ? formatNumber(item.leechers) : '—'}</span></td>
                   <td class="center">
                     <div class="dl-btns">
-                      {#if sanitizeMagnetUrl(item.magnet_url)}
+                      {#if safeMag}
                         <a
                           class="dl-push mono"
-                          href={sanitizeMagnetUrl(item.magnet_url)}
+                          href={safeMag}
                           title="Open magnet URI"
                           aria-label="Open magnet URI"
                           onclick={(e) => e.stopPropagation()}

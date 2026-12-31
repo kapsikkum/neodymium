@@ -64,11 +64,19 @@ export interface WireItemDto {
   published_at: string;
 }
 
+export interface DhtMetaDto {
+  enabled: boolean;
+  running: boolean;
+  known_nodes: number;
+  conntrack_estimate_2m: number;
+}
+
 export interface MetaResponse {
   categories: CategoryNodeDto[];
   sources: SourceMetaDto[];
   counts: TorrentCountsDto;
   wire: WireItemDto[];
+  dht?: DhtMetaDto;
 }
 
 export interface TorrentRiskDto {

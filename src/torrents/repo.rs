@@ -13,6 +13,7 @@ use crate::db::{
 };
 use crate::taxonomy;
 use crate::torrents::query::{SearchFilters, SortDir, SortField};
+use crate::torrents::search::LatestSortKey;
 
 /// Maximum number of activity events retained per torrent record.
 pub const MAX_EVENTS_PER_TORRENT: usize = 50;
@@ -22,7 +23,6 @@ pub(crate) const NON_DHT_COUNT_KEY: &str = "torrents_non_dht_count";
 pub(crate) const DHT_COUNT_KEY: &str = "torrents_dht_count";
 
 const VIEW_COALESCE_SECS: i64 = 60;
-const DHT_SOURCE_SLUG: &str = "dht";
 
 /// Input payload for inserting or upserting a torrent record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,6 +335,7 @@ pub fn index_torrents_with_mode(
     }
 
     batch.commit()?;
+    store.mark_outbox_dirty();
     if immediate_commit {
         flush_outbox_locked(store)?;
     }
@@ -367,6 +368,7 @@ fn flush_outbox_locked(store: &Store) -> Result<usize, DbError> {
     }
 
     if pending.is_empty() {
+        store.mark_outbox_clean();
         return Ok(0);
     }
 
@@ -394,6 +396,7 @@ fn flush_outbox_locked(store: &Store) -> Result<usize, DbError> {
         clear_batch.remove(&ks.outbox, hash.as_bytes());
     }
     clear_batch.commit()?;
+    store.mark_outbox_clean();
 
     tracing::debug!(
         outbox_entries = pending.len(),
@@ -560,6 +563,7 @@ pub fn apply_scrape_update(
     batch.insert(&ks.torrents, id_bytes, serde_json::to_vec(&rec)?);
     batch.insert(&ks.outbox, rec.magnet_hash.as_bytes(), id_bytes);
     batch.commit()?;
+    store.mark_outbox_dirty();
     flush_outbox_locked(store)?;
 
     tracing::info!(
@@ -570,6 +574,74 @@ pub fn apply_scrape_update(
         "torrent scrape update applied"
     );
     Ok(Some(rec))
+}
+
+/// Batch-apply periodic scrape `(id, seeders, leechers)` updates in one `fjall` batch and one
+/// Tantivy commit. Returns the number of modified torrent records.
+pub fn apply_scrape_updates_batch(
+    store: &Store,
+    updates: &[(u64, Option<u32>, Option<u32>)],
+) -> Result<usize, DbError> {
+    if updates.is_empty() {
+        return Ok(0);
+    }
+    let _guard = store
+        .write_lock()
+        .lock()
+        .map_err(|_| DbError::LockPoisoned)?;
+    let ks = store.keyspaces();
+    let now = Utc::now().timestamp();
+    let mut modified: Vec<TorrentRecord> = Vec::new();
+    let mut pending_idx: HashMap<u64, usize> = HashMap::new();
+
+    for &(id, seeders, leechers) in updates {
+        let idx = if let Some(&existing) = pending_idx.get(&id) {
+            existing
+        } else {
+            let Some(rec) = get_torrent(store, id)? else {
+                continue;
+            };
+            let idx = modified.len();
+            modified.push(rec);
+            pending_idx.insert(id, idx);
+            idx
+        };
+        let rec = &mut modified[idx];
+        let mut changed = false;
+        if let Some(s) = seeders {
+            if rec.seeders != Some(s) {
+                rec.seeders = Some(s);
+                changed = true;
+            }
+        }
+        if let Some(l) = leechers {
+            if rec.leechers != Some(l) {
+                rec.leechers = Some(l);
+                changed = true;
+            }
+        }
+        rec.last_scraped_at = Some(now);
+        if changed {
+            rec.updated_at = now;
+        }
+    }
+
+    if modified.is_empty() {
+        return Ok(0);
+    }
+
+    let mut batch = store.database().batch();
+    for rec in &modified {
+        let id_bytes = encode_u64(rec.id);
+        batch.insert(&ks.torrents, id_bytes, serde_json::to_vec(rec)?);
+        batch.insert(&ks.outbox, rec.magnet_hash.as_bytes(), id_bytes);
+    }
+    batch.commit()?;
+    store.mark_outbox_dirty();
+    flush_outbox_locked(store)?;
+
+    tracing::debug!(updated = modified.len(), "applied batch scrape updates");
+    Ok(modified.len())
 }
 
 /// Apply an admin metadata edit via `outbox`, append an `"edited"` audit event, and flush Tantivy.
@@ -651,6 +723,7 @@ pub fn admin_update_torrent(
     batch.insert(&ks.torrents, id_bytes, serde_json::to_vec(&rec)?);
     batch.insert(&ks.outbox, rec.magnet_hash.as_bytes(), id_bytes);
     batch.commit()?;
+    store.mark_outbox_dirty();
     flush_outbox_locked(store)?;
 
     tracing::info!(torrent_id = rec.id, detail = %detail, "torrent edited by admin");
@@ -670,19 +743,22 @@ pub fn list_latest(
     let is_default_newest_first =
         matches!(filters.sort, SortField::Relevance | SortField::PublishedAt)
             && filters.dir == SortDir::Desc;
+    let is_unfiltered = filters.category_ids.is_empty()
+        && filters.source_ids.is_empty()
+        && !filters.names_only
+        && filters.min_size.is_none()
+        && filters.max_size.is_none()
+        && filters.min_seeders.is_none()
+        && filters.max_seeders.is_none()
+        && filters.min_age_secs.is_none()
+        && filters.max_age_secs.is_none();
+    if (!is_unfiltered || !is_default_newest_first) && store.is_outbox_empty() {
+        return crate::torrents::search::list_latest_from_fast_fields(store, filters, now);
+    }
 
     if is_default_newest_first {
         let snapshot = store.database().snapshot();
-        let known_total = if filters.category_ids.is_empty()
-            && filters.source_ids.is_empty()
-            && !filters.names_only
-            && filters.min_size.is_none()
-            && filters.max_size.is_none()
-            && filters.min_seeders.is_none()
-            && filters.max_seeders.is_none()
-            && filters.min_age_secs.is_none()
-            && filters.max_age_secs.is_none()
-        {
+        let known_total = if is_unfiltered {
             // The counts, latest keys, and records are inserted in one batch.
             let count = |key: &str| {
                 decode_meta_u64(snapshot.get(&ks.meta, key.as_bytes())?.as_deref(), key)
@@ -756,7 +832,12 @@ pub fn list_latest(
             if page_end == 0 {
                 continue;
             }
-            let sort_key = LatestSortKey::from_probe(&probe, filters.sort, desc);
+            let primary = match filters.sort {
+                SortField::Relevance | SortField::PublishedAt => 0,
+                SortField::Seeders => u64::from(probe.seeders.unwrap_or(0)),
+                SortField::Size => probe.size_in_bytes,
+            };
+            let sort_key = LatestSortKey::new(primary, probe.published_at, probe.id, desc);
             if heap.len() < page_end {
                 heap.push(sort_key);
             } else if let Some(worst) = heap.peek() {
@@ -783,7 +864,7 @@ pub fn list_latest(
         .skip(filters.offset)
         .take(filters.limit)
     {
-        let Reverse(id) = entry.key.2;
+        let id = entry.id();
         if let Some(raw) = snapshot.get(&ks.torrents, encode_u64(id))? {
             page.push(serde_json::from_slice(&raw)?);
         }
@@ -834,41 +915,71 @@ impl LatestProbe {
     }
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-struct LatestSortKey {
-    key: (u64, i64, Reverse<u64>),
-    desc: bool,
+/// Lightweight projection returned by [`list_latest_wire`] for the live `/api/v1/meta` wire feed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct WireRecord {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub category_id: u32,
+    #[serde(default)]
+    pub source_id: u64,
+    #[serde(default)]
+    pub is_dht: bool,
+    #[serde(default)]
+    pub size_in_bytes: u64,
+    #[serde(default)]
+    pub seeders: Option<u32>,
+    #[serde(default)]
+    pub leechers: Option<u32>,
+    #[serde(default)]
+    pub published_at: i64,
 }
 
-impl LatestSortKey {
-    fn from_probe(probe: &LatestProbe, sort: SortField, desc: bool) -> Self {
-        let primary = match sort {
-            SortField::Relevance | SortField::PublishedAt => 0,
-            SortField::Seeders => u64::from(probe.seeders.unwrap_or(0)),
-            SortField::Size => probe.size_in_bytes,
-        };
-        Self {
-            key: (primary, probe.published_at, Reverse(probe.id)),
-            desc,
+/// Load up to `limit` newest torrent wire summaries without deserializing full records.
+pub fn list_latest_wire(
+    store: &Store,
+    include_dht: bool,
+    limit: usize,
+) -> Result<Vec<WireRecord>, DbError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let ks = store.keyspaces();
+    let snapshot = store.database().snapshot();
+    let mut out: Vec<WireRecord> = Vec::with_capacity(if include_dht { limit * 2 } else { limit });
+
+    let mut take_from = |keyspace: &Keyspace| -> Result<(), DbError> {
+        let mut taken = 0usize;
+        for guard in snapshot.iter(keyspace) {
+            if taken >= limit {
+                break;
+            }
+            let id_bytes = guard.value()?;
+            let id = decode_u64(&id_bytes).ok_or_else(|| {
+                DbError::InvalidRecord("corrupt id bytes in latest index".to_string())
+            })?;
+            let Some(raw) = snapshot.get(&ks.torrents, encode_u64(id))? else {
+                continue;
+            };
+            out.push(serde_json::from_slice(&raw)?);
+            taken += 1;
         }
-    }
-}
+        Ok(())
+    };
 
-impl Ord for LatestSortKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        let ord = self.key.cmp(&other.key);
-        if self.desc {
-            ord.reverse()
-        } else {
-            ord
-        }
+    take_from(&ks.latest_non_dht)?;
+    if include_dht {
+        take_from(&ks.latest_dht)?;
     }
-}
 
-impl PartialOrd for LatestSortKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
+    out.sort_by(|a, b| {
+        b.published_at
+            .cmp(&a.published_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    out.truncate(limit);
+    Ok(out)
 }
 
 /// Category counts for a Fresh feed window, ignoring category selection and pagination.
@@ -911,6 +1022,18 @@ pub fn list_fresh(
     offset: usize,
     now: i64,
 ) -> Result<FreshResult, DbError> {
+    if store.is_outbox_empty() {
+        return crate::torrents::search::list_fresh_from_fast_fields(
+            store,
+            window_secs,
+            category_ids,
+            include_dht,
+            limit,
+            offset,
+            now,
+        );
+    }
+
     let cutoff = now.saturating_sub(window_secs.max(0));
     let selected: HashSet<u32> = category_ids.iter().copied().collect();
     let page_end = offset.saturating_add(limit);
@@ -1028,6 +1151,7 @@ pub fn rebuild_tantivy_index(store: &Store) -> Result<u64, DbError> {
     if !clear_batch.is_empty() {
         clear_batch.commit()?;
     }
+    store.mark_outbox_clean();
 
     tracing::info!(indexed, "rebuilt tantivy index");
     Ok(indexed)
@@ -1040,7 +1164,7 @@ fn resolve_latest_keyspaces(
     if filters.source_ids.is_empty() {
         return Ok((true, filters.include_dht));
     }
-    let dht_id = store.get_source_by_slug(DHT_SOURCE_SLUG)?.map(|s| s.id);
+    let dht_id = store.dht_source_id_cached()?;
     let includes_dht_source = dht_id.is_some_and(|id| filters.source_ids.contains(&id));
     let includes_non_dht_source = filters.source_ids.iter().any(|id| Some(*id) != dht_id);
     Ok((includes_non_dht_source, includes_dht_source))

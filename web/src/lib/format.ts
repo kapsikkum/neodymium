@@ -1,4 +1,9 @@
 const BINARY_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+const INT_FORMATTER = new Intl.NumberFormat('en-US');
+export const PATH_COLLATOR = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: 'base',
+});
 
 export function formatBytes(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) {
@@ -21,19 +26,25 @@ export function formatRate(bytesPerSec: number | null | undefined): string {
   return `${formatBytes(bytesPerSec)}/s`;
 }
 
+export function formatInt(n: number): string {
+  return INT_FORMATTER.format(n);
+}
+
 export function formatNumber(n: number | null | undefined): string {
   if (n === null || n === undefined || !Number.isFinite(n)) {
     return '—';
   }
-  return Math.round(n).toLocaleString('en-US');
+  return INT_FORMATTER.format(Math.round(n));
 }
 
-export function formatRelativeAge(unixSeconds: number | null | undefined): string {
+export function formatRelativeAge(
+  unixSeconds: number | null | undefined,
+  nowSecs = Math.floor(Date.now() / 1000),
+): string {
   if (!unixSeconds || !Number.isFinite(unixSeconds) || unixSeconds <= 0) {
     return '—';
   }
-  const nowSec = Math.floor(Date.now() / 1000);
-  const diff = Math.max(0, nowSec - unixSeconds);
+  const diff = Math.max(0, nowSecs - unixSeconds);
   if (diff < 60) return `${diff}s`;
   const mins = Math.floor(diff / 60);
   if (mins < 60) return `${mins}m`;
@@ -120,10 +131,14 @@ export function formatClockTime(input: string | number | null | undefined): stri
   return `${hh}:${mm}:${ss}`;
 }
 
-export function isFresh(unixSeconds: number | null | undefined): boolean {
+export function isFresh(
+  unixSeconds: number | null | undefined,
+  windowSecs = 86400,
+  nowSecs = Math.floor(Date.now() / 1000),
+): boolean {
   if (!unixSeconds || !Number.isFinite(unixSeconds) || unixSeconds <= 0) return false;
-  const nowSec = Math.floor(Date.now() / 1000);
-  return nowSec - unixSeconds < 86400 && nowSec - unixSeconds >= -3600;
+  const age = nowSecs - unixSeconds;
+  return age < windowSecs && age >= -3600;
 }
 
 export type SceneBadgeTone =

@@ -67,44 +67,59 @@ impl Default for SearchFilters {
     }
 }
 
-impl SearchFilters {
-    /// Expand configured category filters via taxonomy parent/child rules.
-    pub fn expanded_category_ids(&self) -> Vec<u32> {
-        if self.category_ids.is_empty() {
-            Vec::new()
-        } else {
-            taxonomy::expand_filter_ids(&self.category_ids)
-        }
-    }
+/// Pre-computed scalar filter predicates for allocation-free per-candidate filtering.
+#[derive(Debug, Clone)]
+pub struct CompiledFilters<'a> {
+    pub expanded_categories: Vec<u32>,
+    pub source_ids: &'a [u64],
+    pub include_dht: bool,
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+    pub min_seeders: Option<u32>,
+    pub max_seeders: Option<u32>,
+    pub min_files: Option<u64>,
+    pub min_published_at: Option<i64>,
+    pub max_published_at: Option<i64>,
+}
 
-    /// Check whether `record` satisfies all non-textual facet filters.
-    ///
-    /// When `query_has_terms` is `true`, DHT entries are included unless `source_ids` restricts
-    /// sources. When `query_has_terms` is `false`, DHT entries are excluded unless `include_dht`
-    /// is `true` or `source_ids` explicitly restricts to specific source IDs.
-    pub fn matches_record(&self, record: &TorrentRecord, query_has_terms: bool, now: i64) -> bool {
-        if !self.category_ids.is_empty()
-            && !self.expanded_category_ids().contains(&record.category_id)
+impl CompiledFilters<'_> {
+    /// Evaluate all compiled scalar filters without allocating or touching `TorrentRecord`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matches_scalars(
+        &self,
+        category_id: u32,
+        source_id: u64,
+        is_dht: bool,
+        size_in_bytes: u64,
+        seeders: u32,
+        file_count: u64,
+        published_at: i64,
+        query_has_terms: bool,
+    ) -> bool {
+        if !self.expanded_categories.is_empty()
+            && self
+                .expanded_categories
+                .binary_search(&category_id)
+                .is_err()
         {
             return false;
         }
-        if !self.source_ids.is_empty() && !self.source_ids.contains(&record.source_id) {
+        if !self.source_ids.is_empty() && !self.source_ids.contains(&source_id) {
             return false;
         }
-        if !query_has_terms && !self.include_dht && self.source_ids.is_empty() && record.is_dht {
+        if !query_has_terms && !self.include_dht && self.source_ids.is_empty() && is_dht {
             return false;
         }
         if let Some(min_size) = self.min_size {
-            if record.size_in_bytes < min_size {
+            if size_in_bytes < min_size {
                 return false;
             }
         }
         if let Some(max_size) = self.max_size {
-            if record.size_in_bytes > max_size {
+            if size_in_bytes > max_size {
                 return false;
             }
         }
-        let seeders = record.seeders.unwrap_or(0);
         if let Some(min_seeders) = self.min_seeders {
             if seeders < min_seeders {
                 return false;
@@ -115,19 +130,72 @@ impl SearchFilters {
                 return false;
             }
         }
-        if let Some(min_age) = self.min_age_secs {
-            let max_published_at = now.saturating_sub(min_age.max(0));
-            if record.published_at > max_published_at {
+        if let Some(min_files) = self.min_files {
+            if file_count < min_files {
                 return false;
             }
         }
-        if let Some(max_age) = self.max_age_secs {
-            let min_published_at = now.saturating_sub(max_age.max(0));
-            if record.published_at < min_published_at {
+        if let Some(max_published_at) = self.max_published_at {
+            if published_at > max_published_at {
+                return false;
+            }
+        }
+        if let Some(min_published_at) = self.min_published_at {
+            if published_at < min_published_at {
                 return false;
             }
         }
         true
+    }
+}
+
+impl SearchFilters {
+    /// Expand configured category filters via taxonomy parent/child rules.
+    pub fn expanded_category_ids(&self) -> Vec<u32> {
+        if self.category_ids.is_empty() {
+            Vec::new()
+        } else {
+            taxonomy::expand_filter_ids(&self.category_ids)
+        }
+    }
+
+    /// Pre-compute sorted categories and timestamp bounds once before scanning candidates.
+    pub fn compile(&self, now: i64) -> CompiledFilters<'_> {
+        let mut expanded_categories = self.expanded_category_ids();
+        if expanded_categories.len() > 1 {
+            expanded_categories.sort_unstable();
+            expanded_categories.dedup();
+        }
+        CompiledFilters {
+            expanded_categories,
+            source_ids: &self.source_ids,
+            include_dht: self.include_dht,
+            min_size: self.min_size,
+            max_size: self.max_size,
+            min_seeders: self.min_seeders,
+            max_seeders: self.max_seeders,
+            min_files: None,
+            min_published_at: self.max_age_secs.map(|s| now.saturating_sub(s.max(0))),
+            max_published_at: self.min_age_secs.map(|s| now.saturating_sub(s.max(0))),
+        }
+    }
+
+    /// Check whether `record` satisfies all non-textual facet filters.
+    ///
+    /// When `query_has_terms` is `true`, DHT entries are included unless `source_ids` restricts
+    /// sources. When `query_has_terms` is `false`, DHT entries are excluded unless `include_dht`
+    /// is `true` or `source_ids` explicitly restricts to specific source IDs.
+    pub fn matches_record(&self, record: &TorrentRecord, query_has_terms: bool, now: i64) -> bool {
+        self.compile(now).matches_scalars(
+            record.category_id,
+            record.source_id,
+            record.is_dht,
+            record.size_in_bytes,
+            record.seeders.unwrap_or(0),
+            record.files.len() as u64,
+            record.published_at,
+            query_has_terms,
+        )
     }
 }
 
@@ -139,6 +207,66 @@ pub enum QueryTerm {
     Or(Vec<QueryTerm>),
 }
 
+/// Reusable per-search scratch buffers for zero-allocation candidate verification.
+#[derive(Debug, Default)]
+pub struct MatchScratch {
+    name_folded: String,
+    desc_folded: String,
+    files_folded: String,
+    words: Vec<(u8, usize, usize)>,
+}
+
+impl MatchScratch {
+    fn word_str(&self, span: (u8, usize, usize)) -> &str {
+        let (field, start, end) = span;
+        let src = match field {
+            0 => &self.name_folded,
+            1 => &self.desc_folded,
+            _ => &self.files_folded,
+        };
+        &src[start..end]
+    }
+
+    fn contains(&self, needle: &str, names_only: bool) -> bool {
+        if !needle.contains('\n') {
+            return self.name_folded.contains(needle)
+                || (!names_only
+                    && (self.desc_folded.contains(needle) || self.files_folded.contains(needle)));
+        }
+        if names_only {
+            return self.name_folded.contains(needle);
+        }
+        let mut joined = String::with_capacity(
+            self.name_folded.len() + self.desc_folded.len() + self.files_folded.len() + 2,
+        );
+        joined.push_str(&self.name_folded);
+        if !self.desc_folded.is_empty() {
+            joined.push('\n');
+            joined.push_str(&self.desc_folded);
+        }
+        if !self.files_folded.is_empty() {
+            joined.push('\n');
+            joined.push_str(&self.files_folded);
+        }
+        joined.contains(needle)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompiledToken {
+    folded: String,
+    parts: Vec<String>,
+    has_cjk: bool,
+    has_op: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompiledTerm {
+    Word(CompiledToken),
+    Wildcard { parts: Vec<String> },
+    Or(Vec<CompiledTerm>),
+}
+
 /// Parsed search query supporting either Web UI DSL operators or literal plain mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedQuery {
@@ -148,6 +276,9 @@ pub struct ParsedQuery {
     pub phrases: Vec<String>,
     pub excluded_words: Vec<String>,
     pub excluded_substrings: Vec<String>,
+    folded_phrases: Vec<String>,
+    compiled_terms: Vec<CompiledTerm>,
+    compiled_excluded_words: Vec<CompiledToken>,
     remote_slots: Vec<Vec<String>>,
 }
 
@@ -220,6 +351,13 @@ impl ParsedQuery {
             }
         }
 
+        let folded_phrases = phrases.iter().map(|p| fold_text(p)).collect();
+        let compiled_terms = terms.iter().map(compile_term).collect();
+        let compiled_excluded_words = excluded_words
+            .iter()
+            .map(|w| compile_folded_token(w.clone()))
+            .collect();
+
         Self {
             raw: text.to_string(),
             plain_mode: false,
@@ -227,6 +365,9 @@ impl ParsedQuery {
             phrases,
             excluded_words,
             excluded_substrings,
+            folded_phrases,
+            compiled_terms,
+            compiled_excluded_words,
             remote_slots,
         }
     }
@@ -249,6 +390,8 @@ impl ParsedQuery {
             vec![vec![remote_parts.join(" ")]]
         };
 
+        let compiled_terms = terms.iter().map(compile_term).collect();
+
         Self {
             raw: text.to_string(),
             plain_mode: true,
@@ -256,6 +399,9 @@ impl ParsedQuery {
             phrases: Vec::new(),
             excluded_words: Vec::new(),
             excluded_substrings: Vec::new(),
+            folded_phrases: Vec::new(),
+            compiled_terms,
+            compiled_excluded_words: Vec::new(),
             remote_slots,
         }
     }
@@ -327,35 +473,86 @@ impl ParsedQuery {
         file_names: &str,
         names_only: bool,
     ) -> bool {
-        let haystack = build_haystack(name, description, file_names, names_only);
-        let folded_haystack = fold_text(&haystack);
-        let words: Vec<&str> = folded_haystack
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .collect();
-        let word_set: HashSet<&str> = words.iter().copied().collect();
+        let mut scratch = MatchScratch::default();
+        self.matches_record_with_scratch(name, description, file_names, names_only, &mut scratch)
+    }
+
+    /// Exact in-memory post-verifier reusing caller-owned `scratch` buffers to avoid per-doc
+    /// heap allocations.
+    pub fn matches_record_with_scratch(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        file_names: &str,
+        names_only: bool,
+        scratch: &mut MatchScratch,
+    ) -> bool {
+        fold_text_into(name, &mut scratch.name_folded);
 
         for sub in &self.excluded_substrings {
-            if !sub.is_empty() && folded_haystack.contains(sub.as_str()) {
+            if !sub.is_empty() && !sub.contains('\n') && scratch.name_folded.contains(sub.as_str())
+            {
                 return false;
             }
         }
 
-        for ex_word in &self.excluded_words {
-            if matches_word_or_phrase_tokens(ex_word, &folded_haystack, &words, &word_set) {
+        if !names_only {
+            if let Some(desc) = description.filter(|d| !d.is_empty()) {
+                fold_text_into(desc, &mut scratch.desc_folded);
+            } else {
+                scratch.desc_folded.clear();
+            }
+            if !file_names.is_empty() {
+                fold_text_into(file_names, &mut scratch.files_folded);
+            } else {
+                scratch.files_folded.clear();
+            }
+        } else {
+            scratch.desc_folded.clear();
+            scratch.files_folded.clear();
+        }
+
+        for sub in &self.excluded_substrings {
+            if sub.is_empty() {
+                continue;
+            }
+            if sub.contains('\n') {
+                if scratch.contains(sub.as_str(), names_only) {
+                    return false;
+                }
+            } else if !names_only
+                && (scratch.desc_folded.contains(sub.as_str())
+                    || scratch.files_folded.contains(sub.as_str()))
+            {
                 return false;
             }
         }
 
-        for phrase in &self.phrases {
-            let folded_phrase = fold_text(phrase);
-            if !folded_haystack.contains(&folded_phrase) {
+        let needs_words =
+            !self.compiled_excluded_words.is_empty() || !self.compiled_terms.is_empty();
+        if needs_words {
+            scratch.words.clear();
+            push_word_spans(&scratch.name_folded, 0, &mut scratch.words);
+            if !names_only {
+                push_word_spans(&scratch.desc_folded, 1, &mut scratch.words);
+                push_word_spans(&scratch.files_folded, 2, &mut scratch.words);
+            }
+        }
+
+        for ex_word in &self.compiled_excluded_words {
+            if matches_compiled_token(ex_word, scratch, names_only) {
                 return false;
             }
         }
 
-        for term in &self.terms {
-            if !term_matches(term, self.plain_mode, &folded_haystack, &words, &word_set) {
+        for folded_phrase in &self.folded_phrases {
+            if !scratch.contains(folded_phrase.as_str(), names_only) {
+                return false;
+            }
+        }
+
+        for term in &self.compiled_terms {
+            if !compiled_term_matches(term, self.plain_mode, scratch, names_only) {
                 return false;
             }
         }
@@ -461,7 +658,21 @@ pub fn parse_fresh_window(input: &str) -> Option<i64> {
 
 /// Lowercase and fold common Latin diacritics/ligatures while preserving punctuation and CJK.
 pub(crate) fn fold_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::new();
+    fold_text_into(input, &mut out);
+    out
+}
+
+/// Fold `input` directly into `out`, reusing its heap allocation.
+pub(crate) fn fold_text_into(input: &str, out: &mut String) {
+    out.clear();
+    if out.capacity() < input.len() {
+        out.reserve(input.len() - out.capacity());
+    }
+    if input.is_ascii() {
+        out.extend(input.bytes().map(|b| char::from(b.to_ascii_lowercase())));
+        return;
+    }
     for ch in input.chars() {
         if is_combining_mark(ch) {
             continue;
@@ -474,7 +685,6 @@ pub(crate) fn fold_text(input: &str) -> String {
             }
         }
     }
-    out
 }
 
 pub(crate) fn contains_cjk(input: &str) -> bool {
@@ -563,98 +773,130 @@ fn collapse_stars(input: &str) -> String {
     out
 }
 
-fn build_haystack(
-    name: &str,
-    description: Option<&str>,
-    file_names: &str,
-    names_only: bool,
-) -> String {
-    if names_only {
-        return name.to_string();
-    }
-    let mut out = String::from(name);
-    if let Some(desc) = description {
-        if !desc.is_empty() {
-            out.push('\n');
-            out.push_str(desc);
-        }
-    }
-    if !file_names.is_empty() {
-        out.push('\n');
-        out.push_str(file_names);
-    }
-    out
-}
-
-fn term_matches(
-    term: &QueryTerm,
-    plain_mode: bool,
-    folded_haystack: &str,
-    words: &[&str],
-    word_set: &HashSet<&str>,
-) -> bool {
-    match term {
-        QueryTerm::Word(w) => {
-            let folded = fold_text(w);
-            if folded.is_empty() {
-                return true;
-            }
-            if plain_mode && has_operator_chars(&folded) {
-                return folded_haystack.contains(&folded);
-            }
-            matches_word_or_phrase_tokens(&folded, folded_haystack, words, word_set)
-        }
-        QueryTerm::Wildcard(pattern) => {
-            let folded = fold_text(pattern);
-            words.iter().any(|word| wildcard_matches(&folded, word))
-        }
-        QueryTerm::Or(branches) => branches
-            .iter()
-            .any(|b| term_matches(b, plain_mode, folded_haystack, words, word_set)),
-    }
-}
-
-fn matches_word_or_phrase_tokens(
-    folded_token: &str,
-    folded_haystack: &str,
-    words: &[&str],
-    word_set: &HashSet<&str>,
-) -> bool {
-    if folded_token.is_empty() {
-        return false;
-    }
-    if contains_cjk(folded_token) {
-        return folded_haystack.contains(folded_token);
-    }
-    let parts: Vec<&str> = folded_token
+fn compile_folded_token(folded: String) -> CompiledToken {
+    let has_cjk = contains_cjk(&folded);
+    let has_op = has_operator_chars(&folded);
+    let parts = folded
         .split(|c: char| !c.is_alphanumeric())
         .filter(|p| !p.is_empty())
+        .map(str::to_string)
         .collect();
-    if parts.is_empty() {
-        return folded_haystack.contains(folded_token);
-    }
-    if parts.len() == 1 {
-        word_set.contains(parts[0])
-    } else {
-        words
-            .windows(parts.len())
-            .any(|win| win == parts.as_slice())
+    CompiledToken {
+        folded,
+        parts,
+        has_cjk,
+        has_op,
     }
 }
 
-fn wildcard_matches(pattern: &str, word: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
+fn compile_term(term: &QueryTerm) -> CompiledTerm {
+    match term {
+        QueryTerm::Word(w) => CompiledTerm::Word(compile_folded_token(fold_text(w))),
+        QueryTerm::Wildcard(pattern) => {
+            let folded = fold_text(pattern);
+            let parts = folded.split('*').map(str::to_string).collect();
+            CompiledTerm::Wildcard { parts }
+        }
+        QueryTerm::Or(branches) => CompiledTerm::Or(branches.iter().map(compile_term).collect()),
+    }
+}
+
+fn push_word_spans(text: &str, field: u8, out: &mut Vec<(u8, usize, usize)>) {
+    if text.is_empty() {
+        return;
+    }
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            while i < bytes.len() && !bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            if i > start {
+                out.push((field, start, i));
+            }
+        }
+        return;
+    }
+    let mut start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_alphanumeric() {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            out.push((field, s, idx));
+        }
+    }
+    if let Some(s) = start {
+        out.push((field, s, text.len()));
+    }
+}
+
+fn compiled_term_matches(
+    term: &CompiledTerm,
+    plain_mode: bool,
+    scratch: &MatchScratch,
+    names_only: bool,
+) -> bool {
+    match term {
+        CompiledTerm::Word(tok) => {
+            if tok.folded.is_empty() {
+                return true;
+            }
+            if plain_mode && tok.has_op {
+                return scratch.contains(tok.folded.as_str(), names_only);
+            }
+            matches_compiled_token(tok, scratch, names_only)
+        }
+        CompiledTerm::Wildcard { parts } => scratch
+            .words
+            .iter()
+            .any(|&span| wildcard_matches_parts(parts, scratch.word_str(span))),
+        CompiledTerm::Or(branches) => branches
+            .iter()
+            .any(|b| compiled_term_matches(b, plain_mode, scratch, names_only)),
+    }
+}
+
+fn matches_compiled_token(tok: &CompiledToken, scratch: &MatchScratch, names_only: bool) -> bool {
+    if tok.folded.is_empty() {
+        return false;
+    }
+    if tok.has_cjk || tok.parts.is_empty() {
+        return scratch.contains(tok.folded.as_str(), names_only);
+    }
+    if tok.parts.len() == 1 {
+        let target = tok.parts[0].as_str();
+        scratch
+            .words
+            .iter()
+            .any(|&span| scratch.word_str(span) == target)
+    } else {
+        scratch.words.windows(tok.parts.len()).any(|win| {
+            win.iter()
+                .zip(tok.parts.iter())
+                .all(|(&span, part)| scratch.word_str(span) == part.as_str())
+        })
+    }
+}
+
+fn wildcard_matches_parts(parts: &[String], word: &str) -> bool {
     if parts.len() == 1 {
-        return pattern == word;
+        return parts[0] == word;
     }
 
-    let first = parts[0];
+    let first = parts[0].as_str();
     if !word.starts_with(first) {
         return false;
     }
     let mut remainder = &word[first.len()..];
 
-    let last = parts[parts.len() - 1];
+    let last = parts[parts.len() - 1].as_str();
     if !remainder.ends_with(last) {
         return false;
     }
@@ -664,7 +906,7 @@ fn wildcard_matches(pattern: &str, word: &str) -> bool {
         if mid.is_empty() {
             continue;
         }
-        let Some(pos) = remainder.find(mid) else {
+        let Some(pos) = remainder.find(mid.as_str()) else {
             return false;
         };
         remainder = &remainder[pos + mid.len()..];

@@ -449,7 +449,7 @@ pub async fn get_settings(
 ) -> Result<Json<AdminSettingsDto>, ApiError> {
     require_admin(&state, &headers, false, None).await?;
 
-    let dto = state.store.blocking(|s| load_settings_dto(&s)).await?;
+    let dto = load_settings_dto(&state.store)?;
 
     Ok(Json(dto))
 }

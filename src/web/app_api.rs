@@ -14,7 +14,9 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::auth::{self, ApiScope};
 use crate::db::models::TorrentEvent;
-use crate::db::{DhtSettingsRecord, SourceRecord, TorrentFile, TorrentRecord, UserRecord};
+use crate::db::{
+    DhtSettingsRecord, SourceRecord, SourceSummary, TorrentFile, TorrentRecord, UserRecord,
+};
 use crate::dht::{self, DhtEvent, DhtPresetInfo, DhtRateSample, DhtStatsSnapshot};
 use crate::search::{SearchEvent, SourceStatus};
 use crate::taxonomy;
@@ -135,11 +137,20 @@ pub struct WireItemDto {
 }
 
 #[derive(Serialize)]
+pub struct MetaDhtDto {
+    pub enabled: bool,
+    pub running: bool,
+    pub known_nodes: usize,
+    pub conntrack_estimate_2m: usize,
+}
+
+#[derive(Serialize)]
 pub struct MetaResponse {
     pub categories: Vec<CategoryNodeDto>,
     pub sources: Vec<SourceMetaDto>,
     pub counts: TorrentCountsDto,
     pub wire: Vec<WireItemDto>,
+    pub dht: MetaDhtDto,
 }
 
 #[derive(Deserialize)]
@@ -279,15 +290,14 @@ pub async fn auth_status(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<AuthStatusResponse>, ApiError> {
-    let (initialized, public_ui) = state
+    let public_ui = state.store.get_app_setting("public_ui")?.as_deref() == Some("true");
+    let initialized = state
         .store
         .blocking(|s| {
-            let initialized = auth::has_any_user(&s).map_err(|e| match e {
+            auth::has_any_user(&s).map_err(|e| match e {
                 auth::AuthError::Db(db) => db,
                 other => crate::db::DbError::InvalidRecord(other.to_string()),
-            })?;
-            let public_ui = s.get_app_setting("public_ui")?.as_deref() == Some("true");
-            Ok((initialized, public_ui))
+            })
         })
         .await?;
 
@@ -452,26 +462,18 @@ pub async fn get_meta(
     require_ui_read(&state, &headers).await?;
     let include_dht = parse_opt_bool(query.include_dht.as_deref())?.unwrap_or(false);
 
-    let (sources, (non_dht, dht), facets, wire_records) = state
+    let (source_map, (non_dht, dht), facets, wire_records, dht_enabled) = state
         .store
         .blocking(|s| {
-            let sources = s.list_sources()?;
+            let source_map = s.source_lookup_cached()?;
             let counts = torrents::count_torrents(&s)?;
             let facets = torrents::compute_facet_counts(&s)?;
-            let ks = s.keyspaces();
-            let mut latest = take_latest_records(&s, &ks.latest_non_dht, WIRE_LATEST_LIMIT)?;
-            latest.extend(take_latest_records(&s, &ks.latest_dht, WIRE_LATEST_LIMIT)?);
-            latest.sort_by(|a, b| {
-                b.published_at
-                    .cmp(&a.published_at)
-                    .then_with(|| b.id.cmp(&a.id))
-            });
-            latest.truncate(WIRE_LATEST_LIMIT);
-            Ok((sources, counts, facets, latest))
+            let latest = torrents::list_latest_wire(&s, true, WIRE_LATEST_LIMIT)?;
+            let dht_enabled = s.get_dht_settings()?.enabled;
+            Ok((source_map, counts, facets, latest, dht_enabled))
         })
         .await?;
 
-    let source_map = source_lookup_map(&sources);
     let category_counts = if include_dht {
         &facets.by_category_all
     } else {
@@ -506,28 +508,29 @@ pub async fn get_meta(
         })
         .collect();
 
-    let source_dtos = sources
-        .into_iter()
+    let mut source_dtos: Vec<SourceMetaDto> = source_map
+        .values()
         .map(|s| {
             let count = facets.by_source.get(&s.id).copied().unwrap_or(0);
             SourceMetaDto {
                 id: s.id,
-                slug: s.slug,
-                name: s.name,
-                kind: s.kind,
+                slug: s.slug.clone(),
+                name: s.name.clone(),
+                kind: s.kind.clone(),
                 enabled: s.enabled,
                 is_builtin: s.is_builtin,
                 count,
             }
         })
         .collect();
+    source_dtos.sort_by_key(|s| s.id);
 
     let wire = wire_records
         .into_iter()
         .map(|rec| {
             let (source_slug, source) = source_map
                 .get(&rec.source_id)
-                .cloned()
+                .map(|s| (s.slug.clone(), s.name.clone()))
                 .unwrap_or_else(|| ("unknown".to_string(), "Unknown".to_string()));
             let published_at = DateTime::<Utc>::from_timestamp(rec.published_at, 0)
                 .unwrap_or_else(Utc::now)
@@ -546,6 +549,14 @@ pub async fn get_meta(
         })
         .collect();
 
+    let dht_snap = state.dht.status();
+    let dht_dto = MetaDhtDto {
+        enabled: dht_enabled,
+        running: dht_snap.running,
+        known_nodes: dht_snap.known_nodes,
+        conntrack_estimate_2m: dht_snap.conntrack_estimate_2m,
+    };
+
     Ok(Json(MetaResponse {
         categories,
         sources: source_dtos,
@@ -555,6 +566,7 @@ pub async fn get_meta(
             total: non_dht.saturating_add(dht),
         },
         wire,
+        dht: dht_dto,
     }))
 }
 
@@ -579,7 +591,7 @@ pub async fn list_or_search_torrents(
         let (result, source_map) = state
             .store
             .blocking(move |s| {
-                let source_map = source_lookup_map(&s.list_sources()?);
+                let source_map = s.source_lookup_cached()?;
                 let res = torrents::list_fresh(
                     &s,
                     window_secs,
@@ -596,7 +608,7 @@ pub async fn list_or_search_torrents(
         let items = result
             .items
             .into_iter()
-            .map(|rec| to_summary_dto(rec, &source_map))
+            .map(|rec| to_summary_dto_cached(rec, &source_map))
             .collect();
 
         return Ok(Json(TorrentsListResponse {
@@ -694,13 +706,12 @@ pub async fn list_or_search_torrents(
     let (result, source_map) = state
         .store
         .blocking(move |s| {
-            let all_sources = s.list_sources()?;
-            let source_map = source_lookup_map(&all_sources);
+            let source_map = s.source_lookup_cached()?;
             let source_ids = if source_slugs.is_empty() {
                 Vec::new()
             } else {
-                let mut ids: Vec<u64> = all_sources
-                    .iter()
+                let mut ids: Vec<u64> = source_map
+                    .values()
                     .filter(|src| source_slugs.iter().any(|slug| slug == &src.slug))
                     .map(|src| src.id)
                     .collect();
@@ -735,7 +746,7 @@ pub async fn list_or_search_torrents(
     let items = result
         .items
         .into_iter()
-        .map(|rec| to_summary_dto(rec, &source_map))
+        .map(|rec| to_summary_dto_cached(rec, &source_map))
         .collect();
 
     Ok(Json(TorrentsListResponse {
@@ -760,7 +771,7 @@ pub async fn get_torrent_detail(
         .store
         .blocking(move |s| {
             let rec = torrents::record_view(&s, id)?;
-            let sources = source_lookup_map(&s.list_sources()?);
+            let sources = s.source_lookup_cached()?;
             Ok((rec, sources))
         })
         .await?;
@@ -782,7 +793,7 @@ pub async fn get_torrent_detail(
         });
     }
 
-    Ok(Json(to_detail_dto(rec, &source_map)))
+    Ok(Json(to_detail_dto_cached(rec, &source_map)))
 }
 
 /// `POST /api/v1/torrents/{id}/refresh`
@@ -799,12 +810,9 @@ pub async fn refresh_torrent(
         return Err(ApiError::not_found(format!("torrent {id} not found")));
     };
 
-    let source_map = state
-        .store
-        .blocking(|s| Ok(source_lookup_map(&s.list_sources()?)))
-        .await?;
+    let source_map = state.store.source_lookup_cached()?;
 
-    Ok(Json(to_detail_dto(rec, &source_map)))
+    Ok(Json(to_detail_dto_cached(rec, &source_map)))
 }
 
 /// `PATCH /api/v1/torrents/{id}`
@@ -838,7 +846,7 @@ pub async fn patch_torrent(
         .store
         .blocking(move |s| {
             let rec = torrents::admin_update_torrent(&s, id, patch, &actor)?;
-            let sources = source_lookup_map(&s.list_sources()?);
+            let sources = s.source_lookup_cached()?;
             Ok((rec, sources))
         })
         .await?;
@@ -847,7 +855,7 @@ pub async fn patch_torrent(
         return Err(ApiError::not_found(format!("torrent {id} not found")));
     };
 
-    Ok(Json(to_detail_dto(rec, &source_map)))
+    Ok(Json(to_detail_dto_cached(rec, &source_map)))
 }
 
 /// `GET /api/v1/events/search?q=...`
@@ -1033,8 +1041,7 @@ async fn load_dht_status_payload(state: &AppState) -> Result<DhtStatusResponse, 
         .store
         .blocking(|s| {
             let settings = s.get_dht_settings()?;
-            let all_sources = s.list_sources()?;
-            let source_map = source_lookup_map(&all_sources);
+            let source_map = s.source_lookup_cached()?;
             // The monitor only needs the latest discoveries, not a full index count.
             let latest = take_latest_records(&s, &s.keyspaces().latest_dht, DHT_LATEST_LIMIT)?;
             Ok((settings, latest, source_map))
@@ -1043,7 +1050,7 @@ async fn load_dht_status_payload(state: &AppState) -> Result<DhtStatusResponse, 
 
     let latest = latest_records
         .into_iter()
-        .map(|rec| to_summary_dto(rec, &source_map))
+        .map(|rec| to_summary_dto_cached(rec, &source_map))
         .collect();
 
     Ok(DhtStatusResponse {
@@ -1083,17 +1090,43 @@ pub fn source_lookup_map(sources: &[SourceRecord]) -> HashMap<u64, (String, Stri
         .collect()
 }
 
+fn to_summary_dto_cached(
+    rec: TorrentRecord,
+    source_map: &HashMap<u64, SourceSummary>,
+) -> TorrentSummaryDto {
+    let (source_slug, source) = source_map
+        .get(&rec.source_id)
+        .map(|s| (s.slug.clone(), s.name.clone()))
+        .unwrap_or_else(|| ("unknown".to_string(), "Unknown".to_string()));
+    build_summary_dto(rec, source_slug, source)
+}
+
+fn to_detail_dto_cached(
+    rec: TorrentRecord,
+    source_map: &HashMap<u64, SourceSummary>,
+) -> TorrentDetailDto {
+    let (source_slug, source) = source_map
+        .get(&rec.source_id)
+        .map(|s| (s.slug.clone(), s.name.clone()))
+        .unwrap_or_else(|| ("unknown".to_string(), "Unknown".to_string()));
+    build_detail_dto(rec, source_slug, source)
+}
+
 pub fn to_summary_dto(
     rec: TorrentRecord,
     source_map: &HashMap<u64, (String, String)>,
 ) -> TorrentSummaryDto {
-    let category = taxonomy::by_id(rec.category_id)
-        .map(|c| c.name)
-        .unwrap_or("Other");
     let (source_slug, source) = source_map
         .get(&rec.source_id)
         .cloned()
         .unwrap_or_else(|| ("unknown".to_string(), "Unknown".to_string()));
+    build_summary_dto(rec, source_slug, source)
+}
+
+fn build_summary_dto(rec: TorrentRecord, source_slug: String, source: String) -> TorrentSummaryDto {
+    let category = taxonomy::by_id(rec.category_id)
+        .map(|c| c.name)
+        .unwrap_or("Other");
     let risk = torrents::assess_torrent(&rec.name, &rec.files, rec.category_id);
 
     TorrentSummaryDto {
@@ -1126,13 +1159,17 @@ pub fn to_detail_dto(
     rec: TorrentRecord,
     source_map: &HashMap<u64, (String, String)>,
 ) -> TorrentDetailDto {
-    let category = taxonomy::by_id(rec.category_id)
-        .map(|c| c.name)
-        .unwrap_or("Other");
     let (source_slug, source) = source_map
         .get(&rec.source_id)
         .cloned()
         .unwrap_or_else(|| ("unknown".to_string(), "Unknown".to_string()));
+    build_detail_dto(rec, source_slug, source)
+}
+
+fn build_detail_dto(rec: TorrentRecord, source_slug: String, source: String) -> TorrentDetailDto {
+    let category = taxonomy::by_id(rec.category_id)
+        .map(|c| c.name)
+        .unwrap_or("Other");
     let risk = torrents::assess_torrent(&rec.name, &rec.files, rec.category_id);
 
     TorrentDetailDto {

@@ -339,16 +339,48 @@ pub fn encode(value: &BValue) -> Vec<u8> {
     out
 }
 
+fn write_usize_ascii(mut value: usize, out: &mut Vec<u8>) {
+    let mut buf = [0u8; 24];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[pos..]);
+}
+
+fn write_i64_ascii(value: i64, out: &mut Vec<u8>) {
+    if value < 0 {
+        out.push(b'-');
+    }
+    let mut mag = value.unsigned_abs();
+    let mut buf = [0u8; 24];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+        if mag == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[pos..]);
+}
+
 /// Append canonical bencode representation of `value` into `out`.
 pub fn encode_into(value: &BValue, out: &mut Vec<u8>) {
     match value {
         BValue::Int(v) => {
             out.push(b'i');
-            out.extend_from_slice(v.to_string().as_bytes());
+            write_i64_ascii(*v, out);
             out.push(b'e');
         }
         BValue::Bytes(bytes) => {
-            out.extend_from_slice(bytes.len().to_string().as_bytes());
+            write_usize_ascii(bytes.len(), out);
             out.push(b':');
             out.extend_from_slice(bytes);
         }
@@ -362,7 +394,7 @@ pub fn encode_into(value: &BValue, out: &mut Vec<u8>) {
         BValue::Dict(map) => {
             out.push(b'd');
             for (k, v) in map {
-                out.extend_from_slice(k.len().to_string().as_bytes());
+                write_usize_ascii(k.len(), out);
                 out.push(b':');
                 out.extend_from_slice(k);
                 encode_into(v, out);

@@ -1,25 +1,185 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::ops::Bound;
+use std::sync::Arc;
 
 use chrono::Utc;
+use fjall::Readable;
+use serde::Deserialize;
 use tantivy::collector::TopDocs;
+use tantivy::columnar::Column;
 use tantivy::query::{
     AllQuery, BooleanQuery, Occur, PhraseQuery, Query, RangeQuery, RegexQuery, TermQuery,
 };
-use tantivy::schema::{IndexRecordOption, Value};
-use tantivy::{Score, TantivyDocument, Term};
+use tantivy::schema::IndexRecordOption;
+use tantivy::{Score, SegmentReader, Term};
 
-use crate::db::{DbError, SearchFields, Store, TorrentRecord};
+use crate::db::{encode_u64, DbError, SearchFields, Store, TorrentRecord};
+use crate::taxonomy;
 use crate::torrents::query::{
-    contains_cjk, fold_text, has_operator_chars, ParsedQuery, QueryTerm, SearchFilters, SortDir,
-    SortField,
+    contains_cjk, fold_text, has_operator_chars, MatchScratch, ParsedQuery, QueryTerm,
+    SearchFilters, SortDir, SortField,
 };
-use crate::torrents::repo;
+use crate::torrents::repo::{self, FreshCounts, FreshResult};
 
 const MIN_CANDIDATE_POOL: usize = 2_000;
 const MAX_CANDIDATE_POOL: usize = 20_000;
 const CANDIDATE_MULTIPLIER: usize = 20;
 const SEEDER_BOOST_WEIGHT: f32 = 0.15;
+const MAX_INITIAL_HEAP_CAP: usize = 4_096;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) struct LatestSortKey {
+    key: (u64, i64, Reverse<u64>),
+    desc: bool,
+}
+
+impl LatestSortKey {
+    pub(crate) fn new(primary: u64, published_at: i64, id: u64, desc: bool) -> Self {
+        Self {
+            key: (primary, published_at, Reverse(id)),
+            desc,
+        }
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.key.2 .0
+    }
+}
+
+impl Ord for LatestSortKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let ord = self.key.cmp(&other.key);
+        if self.desc {
+            ord.reverse()
+        } else {
+            ord
+        }
+    }
+}
+
+impl PartialOrd for LatestSortKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RankedHit {
+    score: f32,
+    published_at: i64,
+    seeders: u32,
+    size_in_bytes: u64,
+    id: u64,
+}
+
+struct SegmentFastFields {
+    id: Column<u64>,
+    seeders: Column<u64>,
+    published_at: Column<i64>,
+    size_in_bytes: Column<u64>,
+    category_id: Column<u64>,
+    source_id: Column<u64>,
+    is_dht: Column<u64>,
+    file_count: Column<u64>,
+}
+
+impl SegmentFastFields {
+    fn from_segment(seg: &SegmentReader) -> Result<Option<Self>, tantivy::TantivyError> {
+        if seg.num_docs() == 0 {
+            return Ok(None);
+        }
+        let fast = seg.fast_fields();
+        Ok(Some(Self {
+            id: fast.u64("id")?,
+            seeders: fast.u64("seeders")?,
+            published_at: fast.i64("published_at")?,
+            size_in_bytes: fast.u64("size_in_bytes")?,
+            category_id: fast.u64("category_id")?,
+            source_id: fast.u64("source_id")?,
+            is_dht: fast.u64("is_dht")?,
+            file_count: fast.u64("file_count")?,
+        }))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MatchProbe<'a> {
+    #[serde(borrow)]
+    name: Cow<'a, str>,
+    #[serde(default, borrow, deserialize_with = "deserialize_opt_cow_str")]
+    description: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    file_names: Cow<'a, str>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NameOnlyProbe<'a> {
+    #[serde(borrow)]
+    name: Cow<'a, str>,
+}
+
+fn deserialize_opt_cow_str<'de: 'a, 'a, D>(
+    deserializer: D,
+) -> Result<Option<Cow<'a, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct CowStrVisitor;
+    impl<'de> serde::de::Visitor<'de> for CowStrVisitor {
+        type Value = Cow<'de, str>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a string")
+        }
+
+        fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(Cow::Borrowed(v))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Cow::Owned(v.to_owned()))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Cow::Owned(v))
+        }
+    }
+
+    struct OptCowStrVisitor;
+    impl<'de> serde::de::Visitor<'de> for OptCowStrVisitor {
+        type Value = Option<Cow<'de, str>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional string")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_str(CowStrVisitor).map(Some)
+        }
+    }
+
+    deserializer
+        .deserialize_option(OptCowStrVisitor)
+        .map(|opt| {
+            opt.map(|c| match c {
+                Cow::Borrowed(s) => Cow::Borrowed(s),
+                Cow::Owned(s) => Cow::Owned(s),
+            })
+        })
+}
 
 /// Paginated torrent search result with exact total match count.
 #[derive(Debug, Clone)]
@@ -36,8 +196,13 @@ pub struct FacetCounts {
     pub by_category_all: HashMap<u32, u64>,
 }
 
-/// Compute exact per-source and per-category counts from Tantivy columnar fast fields.
+/// Compute exact per-source and per-category counts from Tantivy columnar fast fields, cached
+/// per reader generation in `store`.
 pub fn compute_facet_counts(store: &Store) -> Result<FacetCounts, DbError> {
+    if let Some(cached) = store.cached_facet_counts() {
+        return Ok((*cached).clone());
+    }
+    let generation = store.index_generation();
     let searcher = store.tantivy_reader().searcher();
     let mut counts = FacetCounts::default();
 
@@ -72,7 +237,218 @@ pub fn compute_facet_counts(store: &Store) -> Result<FacetCounts, DbError> {
         }
     }
 
+    store.store_facet_counts(generation, Arc::new(counts.clone()));
     Ok(counts)
+}
+
+/// Scan Tantivy columnar fast fields to filter, count, and rank latest torrents without touching
+/// `fjall` until materializing the final requested page.
+pub fn list_latest_from_fast_fields(
+    store: &Store,
+    filters: &SearchFilters,
+    now: i64,
+) -> Result<(Vec<TorrentRecord>, usize), DbError> {
+    let searcher = store.tantivy_reader().searcher();
+    let compiled = filters.compile(now);
+    let desc = filters.dir == SortDir::Desc;
+    let page_end = filters.offset.saturating_add(filters.limit);
+    let mut heap: BinaryHeap<LatestSortKey> =
+        BinaryHeap::with_capacity(page_end.min(MAX_INITIAL_HEAP_CAP));
+    let mut total = 0usize;
+
+    for seg in searcher.segment_readers() {
+        let Some(cols) = SegmentFastFields::from_segment(seg)? else {
+            continue;
+        };
+        let alive = seg.alive_bitset();
+        for doc_id in 0..seg.max_doc() {
+            if let Some(bits) = alive {
+                if !bits.is_alive(doc_id) {
+                    continue;
+                }
+            }
+            let Some(id) = cols.id.first(doc_id) else {
+                continue;
+            };
+            let published_at = cols.published_at.first(doc_id).unwrap_or(0);
+            let seeders = cols
+                .seeders
+                .first(doc_id)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(u32::MAX);
+            let size_in_bytes = cols.size_in_bytes.first(doc_id).unwrap_or(0);
+            let category_id = cols
+                .category_id
+                .first(doc_id)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let source_id = cols.source_id.first(doc_id).unwrap_or(0);
+            let is_dht = cols.is_dht.first(doc_id).unwrap_or(0) != 0;
+            let file_count = cols.file_count.first(doc_id).unwrap_or(0);
+
+            if !compiled.matches_scalars(
+                category_id,
+                source_id,
+                is_dht,
+                size_in_bytes,
+                seeders,
+                file_count,
+                published_at,
+                false,
+            ) {
+                continue;
+            }
+            total += 1;
+            if page_end == 0 {
+                continue;
+            }
+            let primary = match filters.sort {
+                SortField::Relevance | SortField::PublishedAt => 0,
+                SortField::Seeders => u64::from(seeders),
+                SortField::Size => size_in_bytes,
+            };
+            let sort_key = LatestSortKey::new(primary, published_at, id, desc);
+            if heap.len() < page_end {
+                heap.push(sort_key);
+            } else if let Some(worst) = heap.peek() {
+                if sort_key < *worst {
+                    heap.pop();
+                    heap.push(sort_key);
+                }
+            }
+        }
+    }
+
+    if filters.limit == 0 || filters.offset >= total {
+        return Ok((Vec::new(), total));
+    }
+
+    let snapshot = store.database().snapshot();
+    let ks = store.keyspaces();
+    let mut page = Vec::with_capacity(filters.limit.min(total - filters.offset));
+    for entry in heap
+        .into_sorted_vec()
+        .into_iter()
+        .skip(filters.offset)
+        .take(filters.limit)
+    {
+        if let Some(raw) = snapshot.get(&ks.torrents, encode_u64(entry.id()))? {
+            page.push(serde_json::from_slice(&raw)?);
+        }
+    }
+    Ok((page, total))
+}
+
+/// Scan Tantivy columnar fast fields to compute Fresh feed counts and return the requested newest
+/// page without touching `fjall` until materializing the final page items.
+pub fn list_fresh_from_fast_fields(
+    store: &Store,
+    window_secs: i64,
+    category_ids: &[u32],
+    include_dht: bool,
+    limit: usize,
+    offset: usize,
+    now: i64,
+) -> Result<FreshResult, DbError> {
+    let cutoff = now.saturating_sub(window_secs.max(0));
+    let mut selected: Vec<u32> = category_ids.to_vec();
+    if selected.len() > 1 {
+        selected.sort_unstable();
+        selected.dedup();
+    }
+    let page_end = offset.saturating_add(limit);
+    let mut heap: BinaryHeap<LatestSortKey> =
+        BinaryHeap::with_capacity(page_end.min(MAX_INITIAL_HEAP_CAP));
+    let mut counts = FreshCounts::default();
+    let mut total = 0usize;
+
+    let searcher = store.tantivy_reader().searcher();
+    for seg in searcher.segment_readers() {
+        if seg.num_docs() == 0 {
+            continue;
+        }
+        let fast = seg.fast_fields();
+        let id_col = fast.u64("id")?;
+        let pub_col = fast.i64("published_at")?;
+        let cat_col = fast.u64("category_id")?;
+        let dht_col = fast.u64("is_dht")?;
+        let alive = seg.alive_bitset();
+
+        for doc_id in 0..seg.max_doc() {
+            if let Some(bits) = alive {
+                if !bits.is_alive(doc_id) {
+                    continue;
+                }
+            }
+            let Some(published_at) = pub_col.first(doc_id) else {
+                continue;
+            };
+            if !(cutoff..=now).contains(&published_at) {
+                continue;
+            }
+            if !include_dht && dht_col.first(doc_id).unwrap_or(0) != 0 {
+                continue;
+            }
+            let Some(id) = id_col.first(doc_id) else {
+                continue;
+            };
+            let category_id = cat_col
+                .first(doc_id)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+
+            counts.total += 1;
+            let parent = taxonomy::by_id(category_id).and_then(|cat| cat.parent_id);
+            *counts.categories.entry(category_id).or_default() += 1;
+            if let Some(parent_id) = parent {
+                *counts.categories.entry(parent_id).or_default() += 1;
+            }
+
+            let matches_cat = selected.is_empty()
+                || selected.binary_search(&category_id).is_ok()
+                || parent.is_some_and(|pid| selected.binary_search(&pid).is_ok());
+            if !matches_cat {
+                continue;
+            }
+
+            total += 1;
+            if page_end == 0 {
+                continue;
+            }
+            let sort_key = LatestSortKey::new(0, published_at, id, true);
+            if heap.len() < page_end {
+                heap.push(sort_key);
+            } else if let Some(worst) = heap.peek() {
+                if sort_key < *worst {
+                    heap.pop();
+                    heap.push(sort_key);
+                }
+            }
+        }
+    }
+
+    if limit == 0 || offset >= total {
+        return Ok(FreshResult {
+            items: Vec::new(),
+            total,
+            counts,
+        });
+    }
+
+    let snapshot = store.database().snapshot();
+    let ks = store.keyspaces();
+    let mut items = Vec::with_capacity(limit.min(total - offset));
+    for entry in heap.into_sorted_vec().into_iter().skip(offset).take(limit) {
+        if let Some(raw) = snapshot.get(&ks.torrents, encode_u64(entry.id()))? {
+            items.push(serde_json::from_slice(&raw)?);
+        }
+    }
+
+    Ok(FreshResult {
+        items,
+        total,
+        counts,
+    })
 }
 
 /// Search torrents using dual-tokenizer Tantivy queries, facet filters, exact DSL post-filtering,
@@ -111,6 +487,26 @@ pub fn search_torrents(
         must_clauses.push((Occur::Must, Box::new(AllQuery)));
     }
 
+    for raw in &query.excluded_words {
+        if !has_operator_chars(raw) && !contains_cjk(raw) {
+            let folded = fold_text(raw);
+            if !folded.is_empty() && !folded.contains(char::is_whitespace) {
+                let name_term = Term::from_field_text(fields.name_words, &folded);
+                must_clauses.push((
+                    Occur::MustNot,
+                    Box::new(TermQuery::new(name_term, IndexRecordOption::Basic)),
+                ));
+                if !filters.names_only {
+                    let body_term = Term::from_field_text(fields.body_words, &folded);
+                    must_clauses.push((
+                        Occur::MustNot,
+                        Box::new(TermQuery::new(body_term, IndexRecordOption::Basic)),
+                    ));
+                }
+            }
+        }
+    }
+
     let exclude_dht =
         !query.has_positive_clauses() && !filters.include_dht && filters.source_ids.is_empty();
     append_filter_clauses(&mut must_clauses, fields, filters, now, exclude_dht);
@@ -137,39 +533,92 @@ pub fn search_torrents(
         searcher.search(&tantivy_query, &TopDocs::with_limit(candidate_limit))?
     };
 
-    let mut ranked: Vec<(f32, TorrentRecord)> = Vec::new();
+    let seg_fields: Vec<Option<SegmentFastFields>> = searcher
+        .segment_readers()
+        .iter()
+        .map(SegmentFastFields::from_segment)
+        .collect::<Result<Vec<_>, tantivy::TantivyError>>()?;
+
+    let snapshot = store.database().snapshot();
+    let ks = store.keyspaces();
+    let mut scratch = MatchScratch::default();
+    let compiled_filters = filters.compile(now);
+    let query_has_terms = query.has_positive_clauses();
+
+    let mut ranked: Vec<RankedHit> = Vec::with_capacity(top_docs.len());
     for (bm25, doc_addr) in top_docs {
-        let doc: TantivyDocument = searcher.doc(doc_addr)?;
-        let Some(id) = doc.get_first(fields.id).and_then(|v| v.as_u64()) else {
+        let Some(Some(cols)) = seg_fields.get(doc_addr.segment_ord as usize) else {
             continue;
         };
-        let Some(rec) = repo::get_torrent(store, id)? else {
+        let doc_id = doc_addr.doc_id;
+        let Some(id) = cols.id.first(doc_id) else {
             continue;
         };
-        if !filters.matches_record(&rec, query.has_positive_clauses(), now) {
-            continue;
-        }
-        if !query.matches_record(
-            &rec.name,
-            rec.description.as_deref(),
-            &rec.file_names,
-            filters.names_only,
+        let seeders = cols
+            .seeders
+            .first(doc_id)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(u32::MAX);
+        let published_at = cols.published_at.first(doc_id).unwrap_or(0);
+        let size_in_bytes = cols.size_in_bytes.first(doc_id).unwrap_or(0);
+        let category_id = cols
+            .category_id
+            .first(doc_id)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let source_id = cols.source_id.first(doc_id).unwrap_or(0);
+        let is_dht = cols.is_dht.first(doc_id).unwrap_or(0) != 0;
+        let file_count = cols.file_count.first(doc_id).unwrap_or(0);
+
+        if !compiled_filters.matches_scalars(
+            category_id,
+            source_id,
+            is_dht,
+            size_in_bytes,
+            seeders,
+            file_count,
+            published_at,
+            query_has_terms,
         ) {
             continue;
         }
-        let seeders = rec.seeders.unwrap_or(0) as f32;
-        let score = bm25 * (1.0 + SEEDER_BOOST_WEIGHT * (1.0 + seeders).ln());
-        ranked.push((score, rec));
+        let Some(raw) = snapshot.get(&ks.torrents, encode_u64(id))? else {
+            continue;
+        };
+        let matched = if filters.names_only {
+            let probe: NameOnlyProbe<'_> = serde_json::from_slice(&raw)?;
+            query.matches_record_with_scratch(&probe.name, None, "", true, &mut scratch)
+        } else {
+            let probe: MatchProbe<'_> = serde_json::from_slice(&raw)?;
+            query.matches_record_with_scratch(
+                &probe.name,
+                probe.description.as_deref(),
+                &probe.file_names,
+                false,
+                &mut scratch,
+            )
+        };
+        if !matched {
+            continue;
+        }
+        let score = bm25 * (1.0 + SEEDER_BOOST_WEIGHT * (1.0 + seeders as f32).ln());
+        ranked.push(RankedHit {
+            score,
+            published_at,
+            seeders,
+            size_in_bytes,
+            id,
+        });
     }
 
     sort_ranked(&mut ranked, filters.sort, filters.dir);
     let total = ranked.len();
-    let items = ranked
-        .into_iter()
-        .skip(filters.offset)
-        .take(filters.limit)
-        .map(|(_, rec)| rec)
-        .collect();
+    let mut items = Vec::with_capacity(total.saturating_sub(filters.offset).min(filters.limit));
+    for hit in ranked.into_iter().skip(filters.offset).take(filters.limit) {
+        if let Some(raw) = snapshot.get(&ks.torrents, encode_u64(hit.id))? {
+            items.push(serde_json::from_slice(&raw)?);
+        }
+    }
 
     Ok(SearchResult { items, total })
 }
@@ -527,19 +976,19 @@ fn push_regex_escaped(out: &mut String, ch: char) {
     out.push(ch);
 }
 
-fn sort_ranked(ranked: &mut [(f32, TorrentRecord)], sort: SortField, dir: SortDir) {
-    ranked.sort_by(|(sa, a), (sb, b)| {
+fn sort_ranked(ranked: &mut [RankedHit], sort: SortField, dir: SortDir) {
+    ranked.sort_by(|a, b| {
         let ord = match sort {
-            SortField::Relevance => sa
-                .partial_cmp(sb)
+            SortField::Relevance => a
+                .score
+                .partial_cmp(&b.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.seeders.unwrap_or(0).cmp(&b.seeders.unwrap_or(0)))
+                .then_with(|| a.seeders.cmp(&b.seeders))
                 .then_with(|| a.published_at.cmp(&b.published_at))
                 .then_with(|| b.id.cmp(&a.id)),
             SortField::Seeders => a
                 .seeders
-                .unwrap_or(0)
-                .cmp(&b.seeders.unwrap_or(0))
+                .cmp(&b.seeders)
                 .then_with(|| a.published_at.cmp(&b.published_at))
                 .then_with(|| b.id.cmp(&a.id)),
             SortField::Size => a

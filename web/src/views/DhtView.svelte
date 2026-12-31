@@ -36,7 +36,18 @@
   let presets = $state<DhtPresetInfo[]>([]);
   let stats = $state<DhtStatsSnapshot | null>(null);
   let history = $state.raw<DhtTrafficSample[]>([]);
-  let latest = $state<TorrentSummaryDto[]>([]);
+  let latest = $state.raw<TorrentSummaryDto[]>([]);
+  const latestRows = $derived(
+    latest.map((item) => ({
+      item,
+      badge: sceneBadge(item.category_id, item.category),
+    })),
+  );
+  const nowSecs = $derived.by(() => {
+    void latest;
+    void stats;
+    return Math.floor(Date.now() / 1000);
+  });
   let loading = $state(true);
   let saving = $state(false);
   let error = $state<string | null>(null);
@@ -94,16 +105,45 @@
     return typeof ts === 'number' && Number.isFinite(ts) && ts > 0;
   }
 
+  function isValidSample(sample: DhtTrafficSample): boolean {
+    return (
+      validTime(sample.sampled_at) &&
+      Number.isFinite(sample.bytes_in_per_sec) &&
+      sample.bytes_in_per_sec >= 0 &&
+      Number.isFinite(sample.bytes_out_per_sec) &&
+      sample.bytes_out_per_sec >= 0 &&
+      Number.isFinite(sample.packets_per_sec) &&
+      sample.packets_per_sec >= 0
+    );
+  }
+
   function mergeTraffic(samples: DhtTrafficSample[], current?: DhtTrafficSample) {
-    const merged = new Map<number, DhtTrafficSample>();
-    for (const sample of current ? [...samples, ...history, current] : [...samples, ...history]) {
-      if (
-        validTime(sample.sampled_at) &&
-        [sample.bytes_in_per_sec, sample.bytes_out_per_sec, sample.packets_per_sec]
-          .every((rate) => Number.isFinite(rate) && rate >= 0)
-      ) {
-        merged.set(sample.sampled_at, sample);
+    if (samples.length === 0) {
+      if (!current || !isValidSample(current)) return;
+      const last = history.at(-1);
+      if (!last || current.sampled_at > last.sampled_at) {
+        const cutoff = current.sampled_at - 120;
+        let start = 0;
+        while (start < history.length && history[start].sampled_at < cutoff) {
+          start += 1;
+        }
+        if (history.length - start >= 121) {
+          start = history.length - 120;
+        }
+        history = start === 0 ? [...history, current] : [...history.slice(start), current];
+        return;
       }
+    }
+
+    const merged = new Map<number, DhtTrafficSample>();
+    for (const sample of samples) {
+      if (isValidSample(sample)) merged.set(sample.sampled_at, sample);
+    }
+    for (const sample of history) {
+      if (isValidSample(sample)) merged.set(sample.sampled_at, sample);
+    }
+    if (current && isValidSample(current)) {
+      merged.set(current.sampled_at, current);
     }
     const sorted = [...merged.values()].sort((a, b) => a.sampled_at - b.sampled_at);
     const end = sorted.at(-1)?.sampled_at;
@@ -540,11 +580,11 @@
                   </td>
                 </tr>
               {:else}
-                {#each latest as item (item.id)}
+                {#each latestRows as { item, badge } (item.id)}
                   <tr>
                     <td class="hide-sm">
-                      <span class={['scene-badge', modern && 'modern', `tone-${sceneBadge(item.category_id, item.category).tone}`]}>
-                        {modern ? sceneBadge(item.category_id, item.category).short : sceneBadge(item.category_id, item.category).label}
+                      <span class={['scene-badge', modern && 'modern', `tone-${badge.tone}`]}>
+                        {modern ? badge.short : badge.label}
                       </span>
                     </td>
                     <td>
@@ -574,7 +614,7 @@
                     <td class="right hide-sm">
                       <SwarmBar seeders={item.seeders} leechers={item.leechers} compact />
                     </td>
-                    <td class="right mono muted hide-sm">{formatRelativeAge(item.published_at)}</td>
+                    <td class="right mono muted hide-sm">{formatRelativeAge(item.published_at, nowSecs)}</td>
                     <td class="right">
                       <button
                         type="button"

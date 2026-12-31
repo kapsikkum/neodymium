@@ -7,7 +7,7 @@ use tokio::sync::{broadcast, Notify};
 use tokio::task::JoinSet;
 
 use crate::db::Store;
-use crate::sites::engine::execute_site;
+use crate::sites::engine::execute_site_compiled;
 use crate::sites::http::SiteHttpClient;
 use crate::sites::pacer::SitePacer;
 use crate::sites::registry::{LoadedSite, SiteRegistry};
@@ -585,8 +585,9 @@ async fn run_term_search(
                 slug: site.slug.clone(),
                 name: site.name.clone(),
             });
-            let result = execute_site(
+            let result = execute_site_compiled(
                 &site.definition,
+                &site.compiled,
                 site.source_id,
                 &term,
                 &http,

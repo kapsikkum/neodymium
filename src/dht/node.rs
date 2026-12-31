@@ -153,11 +153,11 @@ pub enum QueryKind {
     },
 }
 
-type PendingMap = HashMap<(SocketAddr, Vec<u8>), oneshot::Sender<KrpcResponse>>;
+type PendingMap = HashMap<(SocketAddr, [u8; 4]), oneshot::Sender<KrpcResponse>>;
 
 struct PendingGuard {
     pending: Arc<Mutex<PendingMap>>,
-    key: Option<(SocketAddr, Vec<u8>)>,
+    key: Option<(SocketAddr, [u8; 4])>,
 }
 
 impl PendingGuard {
@@ -263,19 +263,19 @@ impl DhtNode {
         let (tx, rx) = oneshot::channel();
         let tx_id = {
             let mut guard = self.pending.lock().map_err(|_| DhtError::ShuttingDown)?;
-            let mut chosen = vec![0u8; 4];
+            let mut chosen = [0u8; 4];
             loop {
                 rand::rng().fill_bytes(&mut chosen);
-                if !guard.contains_key(&(addr, chosen.clone())) {
+                if !guard.contains_key(&(addr, chosen)) {
                     break;
                 }
             }
-            guard.insert((addr, chosen.clone()), tx);
+            guard.insert((addr, chosen), tx);
             chosen
         };
         let mut pending_guard = PendingGuard {
             pending: Arc::clone(&self.pending),
-            key: Some((addr, tx_id.clone())),
+            key: Some((addr, tx_id)),
         };
 
         let pkt = match query {
@@ -331,17 +331,27 @@ impl DhtNode {
                                 stats.record_packet_in(len);
                                 match krpc::decode_message(&buf[..len]) {
                                     Ok(KrpcMessage::Response { tx_id, body }) => {
+                                        let Ok(tx_arr): Result<[u8; 4], _> =
+                                            tx_id.as_slice().try_into()
+                                        else {
+                                            continue;
+                                        };
                                         let waiter = pending
                                             .lock()
                                             .ok()
-                                            .and_then(|mut map| map.remove(&(from, tx_id)));
+                                            .and_then(|mut map| map.remove(&(from, tx_arr)));
                                         if let Some(tx) = waiter {
                                             let _ = tx.send(*body);
                                         }
                                     }
                                     Ok(KrpcMessage::Error { tx_id, .. }) => {
+                                        let Ok(tx_arr): Result<[u8; 4], _> =
+                                            tx_id.as_slice().try_into()
+                                        else {
+                                            continue;
+                                        };
                                         if let Ok(mut map) = pending.lock() {
-                                            map.remove(&(from, tx_id));
+                                            map.remove(&(from, tx_arr));
                                         }
                                     }
                                     Ok(KrpcMessage::IncomingQuery) => {

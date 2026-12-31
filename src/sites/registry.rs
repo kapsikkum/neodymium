@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use rust_embed::RustEmbed;
 
 use crate::db::{SourceRecord, Store};
+use crate::sites::engine::CompiledSite;
 use crate::sites::schema::{SiteDefinition, SiteError};
 
 /// Embedded built-in YAML torrent site definitions bundled into the binary.
@@ -24,6 +25,7 @@ pub struct LoadedSite {
     pub is_builtin: bool,
     pub definition_yaml: String,
     pub definition: SiteDefinition,
+    pub compiled: Arc<CompiledSite>,
 }
 
 struct RegistryInner {
@@ -142,10 +144,14 @@ impl SiteRegistry {
 
     /// Return only enabled site definitions sorted alphabetically by slug.
     pub fn enabled_definitions(&self) -> Vec<LoadedSite> {
-        self.list_definitions()
-            .into_iter()
-            .filter(|s| s.enabled)
-            .collect()
+        let guard = self
+            .inner
+            .sites
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut items: Vec<LoadedSite> = guard.values().filter(|s| s.enabled).cloned().collect();
+        items.sort_by(|a, b| a.slug.cmp(&b.slug));
+        items
     }
 
     /// Fetch a single loaded site definition by slug.
@@ -171,6 +177,7 @@ impl SiteRegistry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let def = SiteDefinition::from_yaml(yaml)?;
+        let compiled = Arc::new(CompiledSite::from_definition(&def)?);
         let existing = self.inner.store.get_source_by_slug(&def.slug)?;
         let is_builtin = self.inner.builtin_slugs.contains(&def.slug)
             || existing.as_ref().is_some_and(|r| r.is_builtin);
@@ -202,6 +209,7 @@ impl SiteRegistry {
             is_builtin: saved.is_builtin,
             definition_yaml: yaml.to_string(),
             definition: def,
+            compiled,
         };
         self.insert_cache(loaded.clone());
         Ok(loaded)
@@ -226,6 +234,7 @@ impl SiteRegistry {
 
         let yaml = saved.definition_yaml.clone().unwrap_or_default();
         let def = SiteDefinition::from_yaml(&yaml)?;
+        let compiled = Arc::new(CompiledSite::from_definition(&def)?);
         let loaded = LoadedSite {
             source_id: saved.id,
             slug: saved.slug.clone(),
@@ -234,6 +243,7 @@ impl SiteRegistry {
             is_builtin: saved.is_builtin,
             definition_yaml: yaml,
             definition: def,
+            compiled,
         };
         self.insert_cache(loaded.clone());
         Ok(loaded)
@@ -261,6 +271,7 @@ impl SiteRegistry {
             let embedded = embedded_yaml_for_slug(slug)
                 .ok_or_else(|| SiteError::NotFound(slug.to_string()))?;
             let def = SiteDefinition::from_yaml(&embedded)?;
+            let compiled = Arc::new(CompiledSite::from_definition(&def)?);
             let reset = SourceRecord {
                 id: existing.id,
                 slug: def.slug.clone(),
@@ -282,6 +293,7 @@ impl SiteRegistry {
                 is_builtin: true,
                 definition_yaml: embedded,
                 definition: def,
+                compiled,
             });
             return Ok(true);
         }
@@ -309,8 +321,10 @@ impl SiteRegistry {
                 tracing::warn!(slug = %rec.slug, "site source missing definition_yaml");
                 continue;
             };
-            match SiteDefinition::from_yaml(&yaml) {
-                Ok(def) => {
+            match SiteDefinition::from_yaml(&yaml)
+                .and_then(|def| CompiledSite::from_definition(&def).map(|compiled| (compiled, def)))
+            {
+                Ok((compiled, def)) => {
                     map.insert(
                         rec.slug.clone(),
                         LoadedSite {
@@ -321,6 +335,7 @@ impl SiteRegistry {
                             is_builtin: rec.is_builtin,
                             definition_yaml: yaml,
                             definition: def,
+                            compiled: Arc::new(compiled),
                         },
                     );
                 }

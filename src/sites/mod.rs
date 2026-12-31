@@ -5,7 +5,10 @@ pub mod pacer;
 pub mod registry;
 pub mod schema;
 
-pub use engine::{dry_run_test, dry_run_test_paced, execute_site, SiteSearchOutput};
+pub use engine::{
+    dry_run_test, dry_run_test_paced, execute_site, execute_site_compiled, CompiledSite,
+    SiteSearchOutput,
+};
 pub use http::{NetworkSettings, SiteHttpClient, MAX_RESPONSE_BODY_BYTES};
 pub use magnet::{
     build_magnet_url, decode_base32_btih, ensure_magnet, extract_infohash, normalize_btih,

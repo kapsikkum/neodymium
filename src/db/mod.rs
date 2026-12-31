@@ -1,8 +1,9 @@
 pub mod models;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use chrono::Utc;
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, KvSeparationOptions, OwnedWriteBatch};
@@ -27,7 +28,7 @@ pub const TOKENIZER_TRIGRAM: &str = "neo_trigram";
 
 const DHT_SETTINGS_SINGLETON_KEY: &[u8] = b"singleton";
 const TANTIVY_WRITER_HEAP_BYTES: usize = 30_000_000;
-const FJALL_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+const FJALL_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const SOURCE_SEQ_KEY: &str = "sources_seq";
 
 /// Errors produced by `fjall` or `tantivy` storage operations.
@@ -172,6 +173,17 @@ pub struct SearchFields {
     pub published_at: Field,
 }
 
+/// Lightweight cached source metadata for request-time lookups without deserializing YAML.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceSummary {
+    pub id: u64,
+    pub slug: String,
+    pub name: String,
+    pub kind: String,
+    pub enabled: bool,
+    pub is_builtin: bool,
+}
+
 struct StoreInner {
     db: Database,
     keyspaces: Keyspaces,
@@ -180,6 +192,11 @@ struct StoreInner {
     reader: IndexReader,
     writer: Arc<Mutex<IndexWriter>>,
     fields: SearchFields,
+    app_settings_cache: RwLock<Option<HashMap<String, String>>>,
+    source_lookup_cache: RwLock<Option<Arc<HashMap<u64, SourceSummary>>>>,
+    index_gen: AtomicU64,
+    outbox_pending: AtomicBool,
+    facet_counts_cache: RwLock<Option<(u64, Arc<crate::torrents::search::FacetCounts>)>>,
 }
 
 /// Pure-Rust persistent store backed by `fjall` v3 and `tantivy`.
@@ -212,6 +229,8 @@ impl Store {
             .try_into()?;
         let writer = index.writer_with_num_threads(1, TANTIVY_WRITER_HEAP_BYTES)?;
 
+        let outbox_has_items = !keyspaces.outbox.is_empty()?;
+
         Ok(Self {
             inner: Arc::new(StoreInner {
                 db,
@@ -221,6 +240,11 @@ impl Store {
                 reader,
                 writer: Arc::new(Mutex::new(writer)),
                 fields,
+                app_settings_cache: RwLock::new(None),
+                source_lookup_cache: RwLock::new(None),
+                index_gen: AtomicU64::new(0),
+                outbox_pending: AtomicBool::new(outbox_has_items),
+                facet_counts_cache: RwLock::new(None),
             }),
         })
     }
@@ -350,24 +374,62 @@ impl Store {
         Ok(found)
     }
 
-    /// Read an application setting by key.
+    /// Read an application setting by key from the lazily populated RAM cache.
     pub fn get_app_setting(&self, key: &str) -> Result<Option<String>, DbError> {
-        let Some(raw) = self.inner.keyspaces.app_settings.get(key.as_bytes())? else {
-            return Ok(None);
-        };
-        let value = String::from_utf8(raw.to_vec()).map_err(|err| {
-            DbError::InvalidRecord(format!("non-utf8 app_setting {key:?}: {err}"))
-        })?;
-        Ok(Some(value))
+        {
+            let guard = self
+                .inner
+                .app_settings_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cache) = guard.as_ref() {
+                return Ok(cache.get(key).cloned());
+            }
+        }
+        let mut write = self
+            .inner
+            .app_settings_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cache) = write.as_ref() {
+            return Ok(cache.get(key).cloned());
+        }
+        let loaded = self.load_app_settings_map()?;
+        let value = loaded.get(key).cloned();
+        *write = Some(loaded);
+        Ok(value)
     }
 
-    /// Write or overwrite an application setting by key.
+    fn load_app_settings_map(&self) -> Result<HashMap<String, String>, DbError> {
+        let mut map = HashMap::new();
+        for guard in self.inner.keyspaces.app_settings.iter() {
+            let (raw_key, raw_val) = guard.into_inner()?;
+            let key = String::from_utf8(raw_key.to_vec()).map_err(|err| {
+                DbError::InvalidRecord(format!("non-utf8 app_setting key: {err}"))
+            })?;
+            let val = String::from_utf8(raw_val.to_vec()).map_err(|err| {
+                DbError::InvalidRecord(format!("non-utf8 app_setting value for {key:?}: {err}"))
+            })?;
+            map.insert(key, val);
+        }
+        Ok(map)
+    }
+
+    /// Write or overwrite an application setting by key and update the RAM cache.
     pub fn set_app_setting(&self, key: &str, value: &str) -> Result<(), DbError> {
         let _guard = self.lock_write()?;
         self.inner
             .keyspaces
             .app_settings
             .insert(key.as_bytes(), value.as_bytes())?;
+        let mut write = self
+            .inner
+            .app_settings_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cache) = write.as_mut() {
+            cache.insert(key.to_string(), value.to_string());
+        }
         Ok(())
     }
 
@@ -417,6 +479,53 @@ impl Store {
             sources.push(serde_json::from_slice(&val)?);
         }
         Ok(sources)
+    }
+
+    /// Return a cached `id -> SourceSummary` map loaded lazily from `sources`.
+    pub fn source_lookup_cached(&self) -> Result<Arc<HashMap<u64, SourceSummary>>, DbError> {
+        {
+            let guard = self
+                .inner
+                .source_lookup_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = guard.as_ref() {
+                return Ok(Arc::clone(map));
+            }
+        }
+        let mut write = self
+            .inner
+            .source_lookup_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = write.as_ref() {
+            return Ok(Arc::clone(map));
+        }
+        let mut map = HashMap::new();
+        for guard in self.inner.keyspaces.sources.iter() {
+            let (_, val) = guard.into_inner()?;
+            let rec: SourceRecord = serde_json::from_slice(&val)?;
+            map.insert(
+                rec.id,
+                SourceSummary {
+                    id: rec.id,
+                    slug: rec.slug,
+                    name: rec.name,
+                    kind: rec.kind,
+                    enabled: rec.enabled,
+                    is_builtin: rec.is_builtin,
+                },
+            );
+        }
+        let arc = Arc::new(map);
+        *write = Some(Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Return the cached numeric ID of the built-in `"dht"` source, if present.
+    pub fn dht_source_id_cached(&self) -> Result<Option<u64>, DbError> {
+        let map = self.source_lookup_cached()?;
+        Ok(map.values().find(|s| s.slug == "dht").map(|s| s.id))
     }
 
     /// Fetch a source by numeric ID.
@@ -539,6 +648,11 @@ impl Store {
         }
 
         batch.commit()?;
+        *self
+            .inner
+            .source_lookup_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         Ok(to_save)
     }
 
@@ -555,6 +669,11 @@ impl Store {
         batch.remove(&ks.sources, id_key);
         batch.remove(&ks.source_slug_to_id, existing.slug.as_bytes());
         batch.commit()?;
+        *self
+            .inner
+            .source_lookup_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         Ok(true)
     }
 
@@ -599,12 +718,86 @@ impl Store {
     /// Reload the manual Tantivy `IndexReader` so newly committed segments become visible.
     pub fn reload_reader(&self) -> Result<(), DbError> {
         self.inner.reader.reload()?;
+        self.inner.index_gen.fetch_add(1, Ordering::AcqRel);
         Ok(())
+    }
+
+    /// Return the current monotonic Tantivy reader generation counter.
+    pub fn index_generation(&self) -> u64 {
+        self.inner.index_gen.load(Ordering::Acquire)
+    }
+
+    /// Return `true` when no deferred writes are known to be pending in `outbox`.
+    pub fn is_outbox_empty(&self) -> bool {
+        !self.inner.outbox_pending.load(Ordering::Acquire)
+    }
+
+    /// Mark `outbox` as containing uncommitted deferred writes.
+    pub fn mark_outbox_dirty(&self) {
+        self.inner.outbox_pending.store(true, Ordering::Release);
+    }
+
+    /// Mark `outbox` as completely flushed to Tantivy.
+    pub fn mark_outbox_clean(&self) {
+        self.inner.outbox_pending.store(false, Ordering::Release);
+    }
+
+    /// Return cached facet counts if they match the current Tantivy reader generation.
+    pub fn cached_facet_counts(&self) -> Option<Arc<crate::torrents::search::FacetCounts>> {
+        let current = self.index_generation();
+        let guard = self
+            .inner
+            .facet_counts_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some((cached_gen, counts)) if *cached_gen == current => Some(Arc::clone(counts)),
+            _ => None,
+        }
+    }
+
+    /// Cache facet counts computed for `generation` if it is still the current generation.
+    pub fn store_facet_counts(
+        &self,
+        generation: u64,
+        counts: Arc<crate::torrents::search::FacetCounts>,
+    ) {
+        if self.index_generation() != generation {
+            return;
+        }
+        let mut guard = self
+            .inner
+            .facet_counts_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.index_generation() == generation {
+            *guard = Some((generation, counts));
+        }
+    }
+
+    /// Clear all in-memory read caches and advance `index_generation()`.
+    pub fn invalidate_caches(&self) {
+        *self
+            .inner
+            .app_settings_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .inner
+            .source_lookup_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .inner
+            .facet_counts_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.inner.index_gen.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Verify Tantivy reader health and return the total number of indexed documents.
     pub fn check_index_health(&self) -> Result<u64, DbError> {
-        self.inner.reader.reload()?;
+        self.reload_reader()?;
         let searcher = self.inner.reader.searcher();
         Ok(searcher.num_docs())
     }

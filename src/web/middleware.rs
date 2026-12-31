@@ -469,10 +469,7 @@ pub async fn require_ui_read(state: &AppState, headers: &HeaderMap) -> Result<Ui
         }
     }
 
-    let is_public = state
-        .store
-        .blocking(|s| Ok(s.get_app_setting("public_ui")?.as_deref() == Some("true")))
-        .await?;
+    let is_public = state.store.get_app_setting("public_ui")?.as_deref() == Some("true");
     if is_public {
         return Ok(UiAuth::Public);
     }

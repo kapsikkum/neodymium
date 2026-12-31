@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 
@@ -160,22 +161,20 @@ impl NodeTable {
         active_nodes: &HashSet<SocketAddr>,
         excluded_ips: &HashSet<std::net::IpAddr>,
     ) -> Vec<SocketAddr> {
-        let mut ready: Vec<&NodeEntry> = self
-            .nodes
-            .values()
-            .filter(|e| {
-                e.next_sample_at <= now_secs
-                    && !active_nodes.contains(&e.addr)
-                    && !excluded_ips.contains(&e.addr.ip())
-            })
-            .collect();
-        ready.sort_by(|a, b| {
+        let ready = self.nodes.values().filter(|e| {
+            e.next_sample_at <= now_secs
+                && !active_nodes.contains(&e.addr)
+                && !excluded_ips.contains(&e.addr.ip())
+        });
+        select_top_k(ready, limit, |a, b| {
             a.failures
                 .cmp(&b.failures)
                 .then_with(|| a.next_sample_at.cmp(&b.next_sample_at))
                 .then_with(|| b.last_seen.cmp(&a.last_seen))
-        });
-        ready.into_iter().take(limit).map(|e| e.addr).collect()
+        })
+        .into_iter()
+        .map(|e| e.addr)
+        .collect()
     }
 
     /// Return up to `limit` healthy nodes for `find_node`, skipping busy or cooled-down entries.
@@ -186,38 +185,38 @@ impl NodeTable {
         active_nodes: &HashSet<SocketAddr>,
         cooldowns: &HashMap<SocketAddr, u64>,
     ) -> Vec<SocketAddr> {
-        let mut list: Vec<&NodeEntry> = self
-            .nodes
-            .values()
-            .filter(|e| {
-                !active_nodes.contains(&e.addr)
-                    && cooldowns.get(&e.addr).copied().unwrap_or(0) <= now_secs
-            })
-            .collect();
-        list.sort_by(|a, b| {
-            a.failures
-                .cmp(&b.failures)
-                .then_with(|| {
-                    cooldowns
-                        .get(&a.addr)
-                        .copied()
-                        .unwrap_or(0)
-                        .cmp(&cooldowns.get(&b.addr).copied().unwrap_or(0))
-                })
-                .then_with(|| b.last_seen.cmp(&a.last_seen))
+        let items = self.nodes.values().filter_map(|e| {
+            if active_nodes.contains(&e.addr) {
+                return None;
+            }
+            let cd = cooldowns.get(&e.addr).copied().unwrap_or(0);
+            if cd <= now_secs {
+                Some((e, cd))
+            } else {
+                None
+            }
         });
-        list.into_iter().take(limit).map(|e| e.addr).collect()
+        select_top_k(items, limit, |a, b| {
+            a.0.failures
+                .cmp(&b.0.failures)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| b.0.last_seen.cmp(&a.0.last_seen))
+        })
+        .into_iter()
+        .map(|(e, _)| e.addr)
+        .collect()
     }
 
     /// Return up to `limit` healthy nodes for `find_node` bootstrapping or `get_peers` scraping.
     pub fn pick_bootstrap_candidates(&self, limit: usize) -> Vec<SocketAddr> {
-        let mut list: Vec<&NodeEntry> = self.nodes.values().collect();
-        list.sort_by(|a, b| {
+        select_top_k(self.nodes.values(), limit, |a, b| {
             a.failures
                 .cmp(&b.failures)
                 .then_with(|| b.last_seen.cmp(&a.last_seen))
-        });
-        list.into_iter().take(limit).map(|e| e.addr).collect()
+        })
+        .into_iter()
+        .map(|e| e.addr)
+        .collect()
     }
 
     /// Export up to `limit` best nodes as `(addr, last_seen)` pairs for `dht_nodes`.
@@ -262,6 +261,27 @@ impl NodeTable {
             false
         }
     }
+}
+
+fn select_top_k<T, F>(items: impl Iterator<Item = T>, limit: usize, mut cmp: F) -> Vec<T>
+where
+    F: FnMut(&T, &T) -> Ordering,
+{
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut top: Vec<T> = Vec::with_capacity(limit.saturating_add(1));
+    for item in items {
+        if top.len() == limit && cmp(&item, &top[limit - 1]) != Ordering::Less {
+            continue;
+        }
+        let pos = top.partition_point(|existing| cmp(existing, &item) != Ordering::Greater);
+        top.insert(pos, item);
+        if top.len() > limit {
+            top.pop();
+        }
+    }
+    top
 }
 
 #[cfg(test)]

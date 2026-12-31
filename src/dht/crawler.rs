@@ -5,14 +5,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use fjall::Readable;
 use rand::seq::SliceRandom;
 use rand::Rng;
+use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::db::{decode_u64, Store, TorrentFile};
+use crate::db::{decode_u64, encode_u64, Store, TorrentFile};
 use crate::dht::bloom::BloomFilter;
 use crate::dht::classifier::{self, ClassifyOutcome};
 use crate::dht::info;
@@ -48,6 +50,7 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const TCP_TOTAL_TIMEOUT: Duration = Duration::from_secs(8);
 const SCRAPE_INTERVAL: Duration = Duration::from_secs(60);
 const SCRAPE_LATEST_LIMIT: usize = 100;
+const SCRAPE_FLUSH_BATCH_SIZE: usize = 25;
 const KEYWORDS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const TELEMETRY_LOG_INTERVAL: Duration = Duration::from_secs(30);
 const BOOTSTRAP_FIND_NODE_COOLDOWN_SECS: u64 = 10;
@@ -602,6 +605,7 @@ fn spawn_crawler_with_queue(
 ) -> JoinHandle<()> {
     let fetch_queue: Arc<tokio::sync::Mutex<VecDeque<QueuedHash>>> =
         Arc::new(tokio::sync::Mutex::new(initial_queue));
+    let fetch_notify = Arc::new(Notify::new());
     let seen_ring = Arc::new(Mutex::new(SeenRing::new(SEEN_RING_CAPACITY_PER_GEN)));
     let active_nodes = Arc::new(Mutex::new(HashSet::<SocketAddr>::new()));
     let active_get_peers_nodes = Arc::new(Mutex::new(HashSet::<SocketAddr>::new()));
@@ -751,6 +755,7 @@ fn spawn_crawler_with_queue(
         let s_table = Arc::clone(&table);
         let s_store = store.clone();
         let s_queue = Arc::clone(&fetch_queue);
+        let s_fetch_notify = Arc::clone(&fetch_notify);
         let s_seen = Arc::clone(&seen_ring);
         let s_active = Arc::clone(&active_nodes);
         let s_bootstrap_ips = Arc::clone(&bootstrap_ips);
@@ -866,6 +871,7 @@ fn spawn_crawler_with_queue(
                             let t = Arc::clone(&s_table);
                             let st_db = s_store.clone();
                             let q = Arc::clone(&s_queue);
+                            let fn_notify = Arc::clone(&s_fetch_notify);
                             let ring = Arc::clone(&s_seen);
                             let active = Arc::clone(&s_active);
                             let st = Arc::clone(&s_stats);
@@ -908,6 +914,7 @@ fn spawn_crawler_with_queue(
                                         &st_db,
                                         &ring,
                                         &q,
+                                        &fn_notify,
                                         &st,
                                         max_fetches,
                                     )
@@ -926,6 +933,7 @@ fn spawn_crawler_with_queue(
         let f_node = Arc::clone(&node);
         let f_table = Arc::clone(&table);
         let f_queue = Arc::clone(&fetch_queue);
+        let f_notify = Arc::clone(&fetch_notify);
         let f_active_gp = Arc::clone(&active_get_peers_nodes);
         let f_peers_found = Arc::clone(&peers_found);
         let f_stats = Arc::clone(&stats);
@@ -936,214 +944,215 @@ fn spawn_crawler_with_queue(
         let semaphore = Arc::new(Semaphore::new(max_fetches as usize));
         let fetcher_handle = tokio::spawn(async move {
             let mut in_flight = JoinSet::new();
-            let mut idle_tick = tokio::time::interval(Duration::from_millis(100));
+            let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
             idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tokio::select! {
+                let should_drain = tokio::select! {
                     changed = f_shutdown.changed() => {
                         if changed.is_err() || *f_shutdown.borrow() {
                             break;
                         }
+                        false
                     }
-                    _ = in_flight.join_next(), if !in_flight.is_empty() => {}
-                    _ = idle_tick.tick() => {
-                        while in_flight.len() < max_fetches as usize {
-                            let next_item = {
-                                let mut q = f_queue.lock().await;
-                                let chosen_idx = {
-                                    let Ok(busy) = f_active_gp.lock() else {
-                                        break;
-                                    };
-                                    q.iter().position(|item| {
-                                        item.source_node.is_none_or(|src| !busy.contains(&src))
-                                    })
-                                };
-                                let item = chosen_idx.and_then(|idx| q.remove(idx));
-                                f_stats.set_fetch_queue_len(q.len());
-                                item
-                            };
-                            let Some(queued) = next_item else {
+                    _ = in_flight.join_next(), if !in_flight.is_empty() => true,
+                    _ = f_notify.notified() => true,
+                    _ = idle_tick.tick() => true,
+                };
+                if !should_drain {
+                    continue;
+                }
+                while in_flight.len() < max_fetches as usize {
+                    let next_item = {
+                        let mut q = f_queue.lock().await;
+                        let chosen_idx = {
+                            let Ok(busy) = f_active_gp.lock() else {
                                 break;
                             };
+                            q.iter().position(|item| {
+                                item.source_node.is_none_or(|src| !busy.contains(&src))
+                            })
+                        };
+                        let item = chosen_idx.and_then(|idx| q.remove(idx));
+                        f_stats.set_fetch_queue_len(q.len());
+                        item
+                    };
+                    let Some(queued) = next_item else {
+                        break;
+                    };
 
-                            let info_hash = queued.info_hash;
-                            let source_node = queued.source_node;
-                            let gp_guard = source_node.and_then(|src| {
-                                let mut busy = f_active_gp.lock().ok()?;
-                                if busy.insert(src) {
-                                    Some(ActiveNodeGuard {
-                                        set: Arc::clone(&f_active_gp),
-                                        addr: src,
-                                    })
-                                } else {
-                                    None
+                    let info_hash = queued.info_hash;
+                    let source_node = queued.source_node;
+                    let gp_guard = source_node.and_then(|src| {
+                        let mut busy = f_active_gp.lock().ok()?;
+                        if busy.insert(src) {
+                            Some(ActiveNodeGuard {
+                                set: Arc::clone(&f_active_gp),
+                                addr: src,
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                    if source_node.is_some() && gp_guard.is_none() {
+                        let mut q = f_queue.lock().await;
+                        q.push_front(queued);
+                        f_stats.set_fetch_queue_len(q.len());
+                        break;
+                    }
+
+                    let fallback_nodes = f_table
+                        .lock()
+                        .map(|t| t.pick_bootstrap_candidates(3))
+                        .unwrap_or_default();
+                    let n = Arc::clone(&f_node);
+                    let tbl = Arc::clone(&f_table);
+                    let sem = Arc::clone(&semaphore);
+                    let pf = Arc::clone(&f_peers_found);
+                    let st = Arc::clone(&f_stats);
+                    let kw = Arc::clone(&f_banned);
+                    let idx_tx = f_index_tx.clone();
+                    let sn_tx = f_seen_tx.clone();
+                    in_flight.spawn(async move {
+                        let hash_hex = hex::encode(info_hash);
+                        let now = Utc::now().timestamp();
+                        let (peers, answering_nodes) = find_peers_for_hash(
+                            &n,
+                            Some(&tbl),
+                            info_hash,
+                            source_node,
+                            &fallback_nodes,
+                            Instant::now() + Duration::from_secs(5),
+                        )
+                        .await;
+                        // Release per-node get_peers pacing lock before TCP fetch.
+                        drop(gp_guard);
+
+                        if !peers.is_empty() {
+                            pf.fetch_add(peers.len() as u64, Ordering::Relaxed);
+                            tracing::debug!(
+                                hash = %hash_hex,
+                                peers = peers.len(),
+                                "found peers for infohash"
+                            );
+                        }
+
+                        let _fetch_permit = match sem.acquire_owned().await {
+                            Ok(p) => p,
+                            Err(_) => return,
+                        };
+                        struct ActiveFetchGuard {
+                            stats: Arc<DhtStats>,
+                            generation: u64,
+                            active: bool,
+                        }
+                        impl Drop for ActiveFetchGuard {
+                            fn drop(&mut self) {
+                                if self.active {
+                                    self.stats.dec_active_fetches_for_gen(self.generation);
                                 }
-                            });
-                            if source_node.is_some() && gp_guard.is_none() {
-                                let mut q = f_queue.lock().await;
-                                q.push_front(queued);
-                                f_stats.set_fetch_queue_len(q.len());
+                            }
+                        }
+                        let active = st.inc_active_fetches_for_gen(stats_gen);
+                        let _fetch_guard = ActiveFetchGuard {
+                            stats: Arc::clone(&st),
+                            generation: stats_gen,
+                            active,
+                        };
+                        let Some(raw_info) = fetch_metadata_from_peers(
+                            info_hash,
+                            peers,
+                            None,
+                            Some(Arc::clone(&st)),
+                            TCP_CONNECT_TIMEOUT,
+                            TCP_TOTAL_TIMEOUT,
+                        )
+                        .await
+                        else {
+                            drop(_fetch_guard);
+                            drop(_fetch_permit);
+                            st.inc_metadata_timeouts();
+                            let _ = sn_tx.send((hash_hex, now, SEEN_FLAG_CHECKED)).await;
+                            return;
+                        };
+                        drop(_fetch_guard);
+                        drop(_fetch_permit);
+
+                        let parsed = match info::parse_info_bytes(&raw_info) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                tracing::debug!(
+                                    hash = %hash_hex,
+                                    error = %err,
+                                    "rejected fetched info dict"
+                                );
+                                let _ = sn_tx.send((hash_hex, now, SEEN_FLAG_SKIPPED)).await;
+                                return;
+                            }
+                        };
+
+                        let custom_kw = kw.lock().map(|g| g.clone()).unwrap_or_default();
+                        let category_id = match classifier::classify_torrent(
+                            &parsed.name,
+                            &parsed.files,
+                            &custom_kw,
+                        ) {
+                            ClassifyOutcome::Blocked => {
+                                // Safety invariant: NEVER write blocked hashes to fjall or tantivy.
+                                st.add_torrents_blocked(1);
+                                return;
+                            }
+                            ClassifyOutcome::Category(cat) => cat,
+                        };
+
+                        // Separate BEP 33 swarm scrape ONLY after metadata & safety pass.
+                        let mut scrape_targets = Vec::with_capacity(3);
+                        if let Some(src) = source_node {
+                            scrape_targets.push(src);
+                        }
+                        for ans in answering_nodes {
+                            if scrape_targets.len() >= 3 {
                                 break;
                             }
-
-                            let fallback_nodes = f_table
-                                .lock()
-                                .map(|t| t.pick_bootstrap_candidates(3))
-                                .unwrap_or_default();
-                            let n = Arc::clone(&f_node);
-                            let tbl = Arc::clone(&f_table);
-                            let sem = Arc::clone(&semaphore);
-                            let pf = Arc::clone(&f_peers_found);
-                            let st = Arc::clone(&f_stats);
-                            let kw = Arc::clone(&f_banned);
-                            let idx_tx = f_index_tx.clone();
-                            let sn_tx = f_seen_tx.clone();
-                            in_flight.spawn(async move {
-                                let hash_hex = hex::encode(info_hash);
-                                let now = Utc::now().timestamp();
-                                let (peers, answering_nodes) = find_peers_for_hash(
-                                    &n,
-                                    Some(&tbl),
-                                    info_hash,
-                                    source_node,
-                                    &fallback_nodes,
-                                    Instant::now() + Duration::from_secs(5),
-                                )
-                                .await;
-                                // Release per-node get_peers pacing lock before TCP fetch.
-                                drop(gp_guard);
-
-                                if !peers.is_empty() {
-                                    pf.fetch_add(peers.len() as u64, Ordering::Relaxed);
-                                    tracing::debug!(
-                                        hash = %hash_hex,
-                                        peers = peers.len(),
-                                        "found peers for infohash"
-                                    );
-                                }
-
-                                let _fetch_permit = match sem.acquire_owned().await {
-                                    Ok(p) => p,
-                                    Err(_) => return,
-                                };
-                                struct ActiveFetchGuard {
-                                    stats: Arc<DhtStats>,
-                                    generation: u64,
-                                    active: bool,
-                                }
-                                impl Drop for ActiveFetchGuard {
-                                    fn drop(&mut self) {
-                                        if self.active {
-                                            self.stats.dec_active_fetches_for_gen(self.generation);
-                                        }
-                                    }
-                                }
-                                let active = st.inc_active_fetches_for_gen(stats_gen);
-                                let _fetch_guard = ActiveFetchGuard {
-                                    stats: Arc::clone(&st),
-                                    generation: stats_gen,
-                                    active,
-                                };
-                                let Some(raw_info) = fetch_metadata_from_peers(
-                                    info_hash,
-                                    peers,
-                                    None,
-                                    Some(Arc::clone(&st)),
-                                    TCP_CONNECT_TIMEOUT,
-                                    TCP_TOTAL_TIMEOUT,
-                                )
-                                .await
-                                else {
-                                    drop(_fetch_guard);
-                                    drop(_fetch_permit);
-                                    st.inc_metadata_timeouts();
-                                    let _ = sn_tx.send((hash_hex, now, SEEN_FLAG_CHECKED)).await;
-                                    return;
-                                };
-                                drop(_fetch_guard);
-                                drop(_fetch_permit);
-
-                                let parsed = match info::parse_info_bytes(&raw_info) {
-                                    Ok(p) => p,
-                                    Err(err) => {
-                                        tracing::debug!(
-                                            hash = %hash_hex,
-                                            error = %err,
-                                            "rejected fetched info dict"
-                                        );
-                                        let _ = sn_tx.send((hash_hex, now, SEEN_FLAG_SKIPPED)).await;
-                                        return;
-                                    }
-                                };
-
-                                let custom_kw = kw
-                                    .lock()
-                                    .map(|g| g.clone())
-                                    .unwrap_or_default();
-                                let category_id = match classifier::classify_torrent(
-                                    &parsed.name,
-                                    &parsed.files,
-                                    &custom_kw,
-                                ) {
-                                    ClassifyOutcome::Blocked => {
-                                        // Safety invariant: NEVER write blocked hashes to fjall or tantivy.
-                                        st.add_torrents_blocked(1);
-                                        return;
-                                    }
-                                    ClassifyOutcome::Category(cat) => cat,
-                                };
-
-                                // Separate BEP 33 swarm scrape ONLY after metadata & safety pass.
-                                let mut scrape_targets = Vec::with_capacity(3);
-                                if let Some(src) = source_node {
-                                    scrape_targets.push(src);
-                                }
-                                for ans in answering_nodes {
-                                    if scrape_targets.len() >= 3 {
-                                        break;
-                                    }
-                                    if !scrape_targets.contains(&ans) {
-                                        scrape_targets.push(ans);
-                                    }
-                                }
-                                let scrape = if !scrape_targets.is_empty() {
-                                    scrape_swarm_on_nodes(
-                                        &n,
-                                        info_hash,
-                                        &scrape_targets,
-                                        Instant::now() + Duration::from_secs(2),
-                                    )
-                                    .await
-                                } else {
-                                    SwarmScrapeOutcome::default()
-                                };
-
-                                let magnet_url = format!("magnet:?xt=urn:btih:{hash_hex}");
-                                let new_torrent = NewTorrent {
-                                    magnet_hash: hash_hex.clone(),
-                                    magnet_url,
-                                    name: parsed.name,
-                                    description: None,
-                                    canonical_url: None,
-                                    published_at: now,
-                                    size_in_bytes: parsed.total_size,
-                                    seeders: scrape.seeders,
-                                    leechers: scrape.leechers,
-                                    category_id,
-                                    source_id: dht_source_id,
-                                    is_dht: true,
-                                    files: parsed.files,
-                                };
-                                let _ = idx_tx
-                                    .send(PendingIndexed {
-                                        torrent: new_torrent,
-                                        hash_hex,
-                                        ts: now,
-                                    })
-                                    .await;
-                            });
+                            if !scrape_targets.contains(&ans) {
+                                scrape_targets.push(ans);
+                            }
                         }
-                    }
+                        let scrape = if !scrape_targets.is_empty() {
+                            scrape_swarm_on_nodes(
+                                &n,
+                                info_hash,
+                                &scrape_targets,
+                                Instant::now() + Duration::from_secs(2),
+                            )
+                            .await
+                        } else {
+                            SwarmScrapeOutcome::default()
+                        };
+
+                        let magnet_url = format!("magnet:?xt=urn:btih:{hash_hex}");
+                        let new_torrent = NewTorrent {
+                            magnet_hash: hash_hex.clone(),
+                            magnet_url,
+                            name: parsed.name,
+                            description: None,
+                            canonical_url: None,
+                            published_at: now,
+                            size_in_bytes: parsed.total_size,
+                            seeders: scrape.seeders,
+                            leechers: scrape.leechers,
+                            category_id,
+                            source_id: dht_source_id,
+                            is_dht: true,
+                            files: parsed.files,
+                        };
+                        let _ = idx_tx
+                            .send(PendingIndexed {
+                                torrent: new_torrent,
+                                hash_hex,
+                                ts: now,
+                            })
+                            .await;
+                    });
                 }
             }
             in_flight.abort_all();
@@ -1235,21 +1244,32 @@ fn spawn_crawler_with_queue(
                         let task_store = sc_store.clone();
                         let mut task_shutdown = sc_shutdown.clone();
                         active_scrape.0 = Some(tokio::spawn(async move {
+                            #[derive(Deserialize)]
+                            struct ScrapeTargetProbe {
+                                id: u64,
+                                magnet_hash: String,
+                            }
+
                             let targets = tokio::select! {
                                 _ = task_shutdown.wait_for(|done| *done) => return,
                                 res = task_store.blocking(|s| {
+                                    let ks = s.keyspaces();
+                                    let snapshot = s.database().snapshot();
                                     let mut out = Vec::new();
-                                    for guard in s.keyspaces().latest_dht.iter().take(SCRAPE_LATEST_LIMIT) {
+                                    for guard in snapshot.iter(&ks.latest_dht).take(SCRAPE_LATEST_LIMIT) {
                                         let Ok(id_bytes) = guard.value() else { continue };
                                         let Some(id) = decode_u64(&id_bytes) else { continue };
-                                        if let Ok(Some(rec)) = torrents::get_torrent(&s, id) {
-                                            out.push((rec.id, rec.magnet_hash));
+                                        if let Ok(Some(raw)) = snapshot.get(&ks.torrents, encode_u64(id)) {
+                                            if let Ok(probe) = serde_json::from_slice::<ScrapeTargetProbe>(&raw) {
+                                                out.push((probe.id, probe.magnet_hash));
+                                            }
                                         }
                                     }
                                     Ok(out)
                                 }) => res.unwrap_or_default(),
                             };
 
+                            let mut updates: Vec<(u64, Option<u32>, Option<u32>)> = Vec::new();
                             for (id, hash_hex) in targets {
                                 if *task_shutdown.borrow() {
                                     break;
@@ -1275,20 +1295,23 @@ fn spawn_crawler_with_queue(
                                     ) => outcome,
                                 };
                                 if outcome.seeders.is_some() || outcome.leechers.is_some() {
-                                    tokio::select! {
-                                        _ = task_shutdown.wait_for(|done| *done) => break,
-                                        _ = task_store.blocking(move |s| {
-                                            torrents::apply_scrape_update(
-                                                &s,
-                                                id,
-                                                outcome.seeders,
-                                                outcome.leechers,
-                                                None,
-                                                "dht-bep33-scrape",
-                                            )
-                                        }) => {}
+                                    updates.push((id, outcome.seeders, outcome.leechers));
+                                    if updates.len() >= SCRAPE_FLUSH_BATCH_SIZE {
+                                        let batch = std::mem::take(&mut updates);
+                                        let _ = task_store
+                                            .blocking(move |s| {
+                                                torrents::apply_scrape_updates_batch(&s, &batch)
+                                            })
+                                            .await;
                                     }
                                 }
+                            }
+                            if !updates.is_empty() {
+                                let _ = task_store
+                                    .blocking(move |s| {
+                                        torrents::apply_scrape_updates_batch(&s, &updates)
+                                    })
+                                    .await;
                             }
                         }));
                     }
@@ -1319,12 +1342,14 @@ fn spawn_crawler_with_queue(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn triage_samples(
     mut samples: Vec<[u8; INFO_HASH_LEN]>,
     source_node: Option<SocketAddr>,
     store: &Store,
     seen_ring: &Arc<Mutex<SeenRing>>,
     fetch_queue: &Arc<tokio::sync::Mutex<VecDeque<QueuedHash>>>,
+    fetch_notify: &Notify,
     stats: &Arc<DhtStats>,
     max_fetches: u32,
 ) {
@@ -1344,11 +1369,12 @@ async fn triage_samples(
         return;
     }
 
-    let hex_batch: Vec<String> = fresh.iter().map(hex::encode).collect();
+    let hex_batch = Arc::new(fresh.iter().map(hex::encode).collect::<Vec<String>>());
+    let hex_for_db = Arc::clone(&hex_batch);
     let (db_seen, db_existing) = store
         .blocking(move |s| {
-            let seen = s.seen_hashes(&hex_batch)?;
-            let existing = torrents::existing_hashes(&s, &hex_batch)?;
+            let seen = s.seen_hashes(&hex_for_db)?;
+            let existing = torrents::existing_hashes(&s, &hex_for_db)?;
             Ok((seen, existing))
         })
         .await
@@ -1359,10 +1385,9 @@ async fn triage_samples(
         let Ok(mut ring) = seen_ring.lock() else {
             return;
         };
-        for h in fresh {
-            let hx = hex::encode(h);
+        for (h, hx) in fresh.into_iter().zip(hex_batch.iter()) {
             ring.insert(h);
-            if !db_seen.contains(&hx) && !db_existing.contains(&hx) {
+            if !db_seen.contains(hx) && !db_existing.contains(hx) {
                 to_enqueue.push(QueuedHash {
                     info_hash: h,
                     source_node,
@@ -1372,15 +1397,22 @@ async fn triage_samples(
     }
 
     if !to_enqueue.is_empty() {
-        let mut q = fetch_queue.lock().await;
-        for item in to_enqueue {
-            if is_backpressured(q.len(), max_fetches) {
-                stats.set_sampling_paused(true);
-                break;
+        let mut pushed = false;
+        {
+            let mut q = fetch_queue.lock().await;
+            for item in to_enqueue {
+                if is_backpressured(q.len(), max_fetches) {
+                    stats.set_sampling_paused(true);
+                    break;
+                }
+                q.push_front(item);
+                pushed = true;
             }
-            q.push_front(item);
+            stats.set_fetch_queue_len(q.len());
         }
-        stats.set_fetch_queue_len(q.len());
+        if pushed {
+            fetch_notify.notify_one();
+        }
     }
 }
 
@@ -1535,12 +1567,14 @@ mod tests {
         let samples: Vec<[u8; 20]> = (0u8..8).map(|i| [i + 1; 20]).collect();
         let ring = Arc::new(Mutex::new(SeenRing::new(100)));
         let queue = Arc::new(tokio::sync::Mutex::new(VecDeque::new()));
+        let notify = Notify::new();
         triage_samples(
             vec![existing_hash, samples[0]],
             Some(seed_addr),
             &store,
             &ring,
             &queue,
+            &notify,
             &stats,
             max_fetches,
         )
@@ -1557,6 +1591,7 @@ mod tests {
                 &store,
                 &ring,
                 &queue,
+                &notify,
                 &stats,
                 max_fetches,
             )

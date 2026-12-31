@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { formatInt } from '../lib/format';
+
   interface Props {
     seeders: number | null | undefined;
     leechers: number | null | undefined;
@@ -15,9 +17,9 @@
 
 <div class={['swarm', compact && 'compact']}>
   <div class="swarm-nums mono">
-    <span class="seed" title="Seeders">{s === null ? '—' : s.toLocaleString('en-US')}</span>
+    <span class="seed" title="Seeders">{s === null ? '—' : formatInt(s)}</span>
     <span class="sep">/</span>
-    <span class="leech" title="Leechers">{l === null ? '—' : l.toLocaleString('en-US')}</span>
+    <span class="leech" title="Leechers">{l === null ? '—' : formatInt(l)}</span>
   </div>
   <div class="swarm-track" aria-hidden="true">
     {#if total > 0}

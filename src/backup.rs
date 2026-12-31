@@ -541,6 +541,7 @@ fn import_backup_with_limits<R: Read>(
     if stats.torrents > 0 {
         stats.reindexed = rebuild_tantivy_index(store)?;
     }
+    store.invalidate_caches();
 
     tracing::info!(
         mode = ?stats.mode,

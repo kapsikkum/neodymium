@@ -29,12 +29,8 @@ pub async fn handle_torznab(
 ) -> Response {
     let params = parse_lowercase_query(raw_query.as_deref());
 
-    let require_key = match state
-        .store
-        .blocking(|s| Ok(s.get_app_setting("require_torznab_api_key")?.as_deref() != Some("false")))
-        .await
-    {
-        Ok(val) => val,
+    let require_key = match state.store.get_app_setting("require_torznab_api_key") {
+        Ok(val) => val.as_deref() != Some("false"),
         Err(err) => {
             tracing::error!(error = %err, "failed to read require_torznab_api_key");
             return xml_error(900, "Internal error");

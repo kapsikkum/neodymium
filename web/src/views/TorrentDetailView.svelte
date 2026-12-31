@@ -12,6 +12,7 @@
     formatNumber,
     formatRelativeAge,
     formatRfc3339,
+    PATH_COLLATOR,
     sanitizeExternalUrl,
     sanitizeMagnetUrl,
     sceneBadge,
@@ -37,6 +38,7 @@
   let fileFilter = $state('');
   let fileSort = $state<'path' | 'size'>('path');
   let fileDir = $state<'asc' | 'desc'>('asc');
+  let fileRenderLimit = $state(200);
 
   let editOpen = $state(false);
   let editName = $state('');
@@ -71,6 +73,11 @@
   const modern = $derived(isModernTheme(themeState.current));
   const badge = $derived(torrent ? sceneBadge(torrent.category_id, torrent.category) : null);
 
+  const nowSecs = $derived.by(() => {
+    void torrent;
+    return Math.floor(Date.now() / 1000);
+  });
+
   const filteredFiles = $derived.by(() => {
     if (!torrent) return [];
     const term = fileFilter.trim().toLowerCase();
@@ -79,11 +86,13 @@
       : [...torrent.files];
     list.sort((a, b) => {
       const cmp =
-        fileSort === 'path' ? a.path.localeCompare(b.path) : a.size - b.size;
+        fileSort === 'path' ? PATH_COLLATOR.compare(a.path, b.path) : a.size - b.size;
       return fileDir === 'asc' ? cmp : -cmp;
     });
     return list;
   });
+
+  const visibleFiles = $derived(filteredFiles.slice(0, fileRenderLimit));
 
   const sortedEvents = $derived.by(() => {
     if (!torrent) return [];
@@ -204,6 +213,12 @@
       fileDir = col === 'size' ? 'desc' : 'asc';
     }
   }
+
+  $effect(() => {
+    void id;
+    void fileFilter;
+    fileRenderLimit = 200;
+  });
 
   $effect(() => {
     const currentId = id;
@@ -347,19 +362,19 @@
 
         <div class="stat-card">
           <span class="stat-label">Published</span>
-          <span class="stat-value">{formatRelativeAge(torrent.published_at)}</span>
+          <span class="stat-value">{formatRelativeAge(torrent.published_at, nowSecs)}</span>
           <span class="stat-sub">{formatRfc3339(torrent.published_at)}</span>
         </div>
 
         <div class="stat-card">
           <span class="stat-label">Views</span>
           <span class="stat-value">{formatNumber(torrent.view_count)}</span>
-          <span class="stat-sub">last {formatRelativeAge(torrent.last_viewed_at)}</span>
+          <span class="stat-sub">last {formatRelativeAge(torrent.last_viewed_at, nowSecs)}</span>
         </div>
 
         <div class="stat-card">
           <span class="stat-label">Last scraped</span>
-          <span class="stat-value">{formatRelativeAge(torrent.last_scraped_at)}</span>
+          <span class="stat-value">{formatRelativeAge(torrent.last_scraped_at, nowSecs)}</span>
           <span class="stat-sub">{formatRfc3339(torrent.last_scraped_at)}</span>
         </div>
       </div>
@@ -507,7 +522,7 @@
                   </td>
                 </tr>
               {:else}
-                {#each filteredFiles as f, i (`${f.path}:${f.size}:${i}`)}
+                {#each visibleFiles as f, i (`${f.path}:${f.size}:${i}`)}
                   <tr>
                     <td class="mono file-path">
                       <Icon name="file" size={14} class="file-icon" />
@@ -520,6 +535,29 @@
             </tbody>
           </table>
         </div>
+        {#if filteredFiles.length > fileRenderLimit}
+          <div class="file-tree-more">
+            <span class="mono muted" style="font-size: 12px">
+              Showing {formatNumber(visibleFiles.length)} of {formatNumber(filteredFiles.length)} files
+            </span>
+            <div class="file-tree-more-actions">
+              <button
+                type="button"
+                class="btn btn-sm"
+                onclick={() => (fileRenderLimit += 200)}
+              >
+                Show {Math.min(200, filteredFiles.length - fileRenderLimit)} more
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                onclick={() => (fileRenderLimit = filteredFiles.length)}
+              >
+                Show all ({formatNumber(filteredFiles.length)})
+              </button>
+            </div>
+          </div>
+        {/if}
       </div>
     </section>
 
@@ -756,5 +794,21 @@
   .file-path :global(.file-icon) {
     color: var(--text-muted);
     flex-shrink: 0;
+  }
+
+  .file-tree-more {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+    border-top: 1px solid var(--border-subtle);
+    flex-wrap: wrap;
+  }
+
+  .file-tree-more-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
   }
 </style>

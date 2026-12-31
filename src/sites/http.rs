@@ -16,6 +16,7 @@ pub const MAX_RESPONSE_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 const MAX_REDIRECT_HOPS: usize = 5;
 const MAX_PROXY_CLIENTS: usize = 32;
+const MAX_PREALLOC_BODY_BYTES: usize = 256 * 1024;
 const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (compatible; Neodymium/0.1; +https://github.com/neodymium)";
 
@@ -403,6 +404,7 @@ fn build_header_map(headers: &HashMap<String, String>) -> Result<HeaderMap, Site
 
 async fn read_body_capped(mut resp: Response, url: &str) -> Result<String, SiteError> {
     let safe_url = net_safety::redact_url_for_log(url);
+    let mut initial_cap = 0usize;
     if let Some(len_hdr) = resp.headers().get(CONTENT_LENGTH) {
         if let Ok(len_str) = len_hdr.to_str() {
             if let Ok(len) = len_str.trim().parse::<u64>() {
@@ -411,11 +413,12 @@ async fn read_body_capped(mut resp: Response, url: &str) -> Result<String, SiteE
                         "response from {safe_url} exceeds 4 MiB limit ({len} bytes)"
                     )));
                 }
+                initial_cap = (len as usize).min(MAX_PREALLOC_BODY_BYTES);
             }
         }
     }
 
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(initial_cap);
     while let Some(chunk) = resp.chunk().await.map_err(|err| {
         SiteError::Http(format!(
             "failed reading response body from {safe_url}: {}",
@@ -430,5 +433,8 @@ async fn read_body_capped(mut resp: Response, url: &str) -> Result<String, SiteE
         buf.extend_from_slice(&chunk);
     }
 
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(s),
+        Err(err) => Ok(String::from_utf8_lossy(err.as_bytes()).into_owned()),
+    }
 }

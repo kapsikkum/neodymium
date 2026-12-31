@@ -31,7 +31,85 @@ pub struct SiteSearchOutput {
     pub latency_ms: u64,
 }
 
-/// Precompiled regex cache keyed by pattern string for a single site execution.
+/// Pre-parsed CSS selector paired with an optional `@attr` suffix.
+#[derive(Debug)]
+struct CompiledSelector {
+    selector: Option<Selector>,
+    attr: Option<String>,
+}
+
+impl CompiledSelector {
+    fn parse(raw: &str) -> Result<Self, SiteError> {
+        let (sel_part, attr_opt) = split_selector_attr(raw);
+        let selector = if sel_part.is_empty() {
+            if attr_opt.is_none() {
+                return Err(SiteError::InvalidSelector {
+                    selector: raw.to_string(),
+                    reason: "selector must not be empty".to_string(),
+                });
+            }
+            None
+        } else {
+            Some(
+                Selector::parse(sel_part).map_err(|err| SiteError::InvalidSelector {
+                    selector: raw.to_string(),
+                    reason: err.to_string(),
+                })?,
+            )
+        };
+        Ok(Self {
+            selector,
+            attr: attr_opt.map(ToString::to_string),
+        })
+    }
+}
+
+/// Pre-parsed HTML CSS selectors for list items, optional detail links, and named field rules.
+#[derive(Debug)]
+struct CompiledHtmlSelectors {
+    item_selector: Selector,
+    detail_link_selector: Option<CompiledSelector>,
+    field_selectors: [Option<CompiledSelector>; 10],
+}
+
+impl CompiledHtmlSelectors {
+    fn from_definition(def: &SiteDefinition) -> Result<Self, SiteError> {
+        let item_sel_str =
+            def.response.item_selector.as_deref().ok_or_else(|| {
+                SiteError::InvalidField("missing response.item_selector".to_string())
+            })?;
+        let item_selector =
+            Selector::parse(item_sel_str).map_err(|err| SiteError::InvalidSelector {
+                selector: item_sel_str.to_string(),
+                reason: err.to_string(),
+            })?;
+
+        let detail_link_selector = match &def.response.detail {
+            Some(detail_cfg) => Some(CompiledSelector::parse(&detail_cfg.url_selector)?),
+            None => None,
+        };
+
+        let mut field_selectors: [Option<CompiledSelector>; 10] = std::array::from_fn(|_| None);
+        for (slot, (_field_name, rule_opt)) in def.fields.named_rules().into_iter().enumerate() {
+            if let Some(selector_raw) = rule_opt
+                .and_then(|rule| rule.selector.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                field_selectors[slot] = Some(CompiledSelector::parse(selector_raw)?);
+            }
+        }
+
+        Ok(Self {
+            item_selector,
+            detail_link_selector,
+            field_selectors,
+        })
+    }
+}
+
+/// Precompiled regex cache keyed by pattern string for a site definition.
+#[derive(Debug)]
 struct CompiledRegexes {
     map: HashMap<String, Regex>,
 }
@@ -60,6 +138,26 @@ impl CompiledRegexes {
 
     fn get(&self, pattern: &str) -> Option<&Regex> {
         self.map.get(pattern)
+    }
+}
+
+/// Pre-compiled regex transforms and HTML CSS selectors reusable across searches.
+#[derive(Debug)]
+pub struct CompiledSite {
+    regexes: CompiledRegexes,
+    html: Option<CompiledHtmlSelectors>,
+}
+
+impl CompiledSite {
+    /// Compile all regex transforms and, for HTML sites, CSS selectors for `def`.
+    pub fn from_definition(def: &SiteDefinition) -> Result<Self, SiteError> {
+        let regexes = CompiledRegexes::from_definition(def)?;
+        let html = if def.response.format == ResponseFormat::Html {
+            Some(CompiledHtmlSelectors::from_definition(def)?)
+        } else {
+            None
+        };
+        Ok(Self { regexes, html })
     }
 }
 
@@ -105,11 +203,27 @@ pub async fn execute_site(
     pacer: &SitePacer,
     store: &Store,
 ) -> Result<SiteSearchOutput, SiteError> {
-    execute_site_inner(def, source_id, query, http, pacer, store, true).await
+    let compiled = CompiledSite::from_definition(def)?;
+    execute_site_inner(def, &compiled, source_id, query, http, pacer, store, true).await
 }
 
+/// Execute a site definition reusing pre-compiled regexes and HTML CSS selectors.
+pub async fn execute_site_compiled(
+    def: &SiteDefinition,
+    compiled: &CompiledSite,
+    source_id: u64,
+    query: &str,
+    http: &SiteHttpClient,
+    pacer: &SitePacer,
+    store: &Store,
+) -> Result<SiteSearchOutput, SiteError> {
+    execute_site_inner(def, compiled, source_id, query, http, pacer, store, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_site_inner(
     def: &SiteDefinition,
+    compiled: &CompiledSite,
     source_id: u64,
     query: &str,
     http: &SiteHttpClient,
@@ -118,7 +232,6 @@ async fn execute_site_inner(
     skip_existing: bool,
 ) -> Result<SiteSearchOutput, SiteError> {
     let started = Instant::now();
-    let regexes = CompiledRegexes::from_definition(def)?;
     let settings = store.blocking(|s| NetworkSettings::load(&s)).await?;
     let target_url = def.render_url(query);
 
@@ -137,14 +250,16 @@ async fn execute_site_inner(
 
     let mut warnings = Vec::new();
     let (raw_count, torrents) = match def.response.format {
-        ResponseFormat::Json => parse_json(def, source_id, &body, &regexes, &mut warnings)?,
-        ResponseFormat::Rss => parse_rss(def, source_id, &body, &regexes, &mut warnings)?,
+        ResponseFormat::Json => {
+            parse_json(def, source_id, &body, &compiled.regexes, &mut warnings)?
+        }
+        ResponseFormat::Rss => parse_rss(def, source_id, &body, &compiled.regexes, &mut warnings)?,
         ResponseFormat::Html => {
             parse_html(
                 def,
                 source_id,
                 &body,
-                &regexes,
+                compiled,
                 http,
                 pacer,
                 store,
@@ -184,7 +299,8 @@ pub async fn dry_run_test_paced(
     store: &Store,
 ) -> Result<SiteSearchOutput, SiteError> {
     def.validate()?;
-    execute_site_inner(def, 0, query, http, pacer, store, false).await
+    let compiled = CompiledSite::from_definition(def)?;
+    execute_site_inner(def, &compiled, 0, query, http, pacer, store, false).await
 }
 
 fn parse_json(
@@ -560,7 +676,7 @@ async fn parse_html(
     def: &SiteDefinition,
     source_id: u64,
     body: &str,
-    regexes: &CompiledRegexes,
+    compiled: &CompiledSite,
     http: &SiteHttpClient,
     pacer: &SitePacer,
     store: &Store,
@@ -573,36 +689,34 @@ async fn parse_html(
         detail_url: Option<String>,
     }
 
-    let item_sel_str = def
-        .response
-        .item_selector
-        .as_deref()
+    let html = compiled
+        .html
+        .as_ref()
         .ok_or_else(|| SiteError::InvalidField("missing response.item_selector".to_string()))?;
-    let item_selector =
-        Selector::parse(item_sel_str).map_err(|err| SiteError::InvalidSelector {
-            selector: item_sel_str.to_string(),
-            reason: err.to_string(),
-        })?;
 
     let mut pending: Vec<PendingHtmlItem> = Vec::new();
     {
         let doc = Html::parse_document(body);
-        for el in doc.select(&item_selector) {
+        for el in doc.select(&html.item_selector) {
             let mut extracted = ExtractedFields::default();
-            for (field_name, rule_opt) in def.fields.named_rules() {
+            for (slot, (field_name, rule_opt)) in def.fields.named_rules().into_iter().enumerate() {
                 let Some(rule) = rule_opt else {
                     continue;
                 };
                 if rule.from == FieldSource::Detail {
                     continue;
                 }
-                let raw = extract_html_element_rule(el, rule);
+                let raw = html.field_selectors[slot]
+                    .as_ref()
+                    .and_then(|sel| extract_html_element_rule(el, sel));
                 *extracted.field_mut(field_name) =
-                    apply_transforms(raw, rule, &def.base_url, regexes);
+                    apply_transforms(raw, rule, &def.base_url, &compiled.regexes);
             }
 
-            let detail_url = if let Some(detail_cfg) = &def.response.detail {
-                extract_detail_url(el, &detail_cfg.url_selector, &def.base_url)
+            let detail_url = if def.response.detail.is_some() {
+                html.detail_link_selector
+                    .as_ref()
+                    .and_then(|sel| extract_detail_url(el, sel, &def.base_url))
             } else {
                 None
             };
@@ -706,15 +820,17 @@ async fn parse_html(
 
         {
             let detail_doc = Html::parse_document(&detail_body);
-            for (field_name, rule_opt) in def.fields.named_rules() {
+            for (slot, (field_name, rule_opt)) in def.fields.named_rules().into_iter().enumerate() {
                 let Some(rule) = rule_opt else {
                     continue;
                 };
                 if rule.from != FieldSource::Detail {
                     continue;
                 }
-                let raw = extract_html_doc_rule(&detail_doc, rule);
-                let transformed = apply_transforms(raw, rule, &def.base_url, regexes);
+                let raw = html.field_selectors[slot]
+                    .as_ref()
+                    .and_then(|sel| extract_html_doc_rule(&detail_doc, sel));
+                let transformed = apply_transforms(raw, rule, &def.base_url, &compiled.regexes);
                 if transformed.is_some() {
                     *item.extracted.field_mut(field_name) = transformed;
                 }
@@ -740,15 +856,16 @@ async fn parse_html(
     Ok((raw_count, torrents))
 }
 
-fn extract_detail_url(el: ElementRef<'_>, raw_selector: &str, base_url: &str) -> Option<String> {
-    let (sel_part, attr_opt) = split_selector_attr(raw_selector);
-    let target_el = if sel_part.is_empty() {
-        el
-    } else {
-        let sel = Selector::parse(sel_part).ok()?;
-        el.select(&sel).next()?
+fn extract_detail_url(
+    el: ElementRef<'_>,
+    compiled_sel: &CompiledSelector,
+    base_url: &str,
+) -> Option<String> {
+    let target_el = match &compiled_sel.selector {
+        Some(sel) => el.select(sel).next()?,
+        None => el,
     };
-    let raw = match attr_opt {
+    let raw = match compiled_sel.attr.as_deref() {
         Some(attr) => target_el.value().attr(attr)?.to_string(),
         None => target_el
             .value()
@@ -763,36 +880,23 @@ fn extract_detail_url(el: ElementRef<'_>, raw_selector: &str, base_url: &str) ->
     join_url(base_url, trimmed)
 }
 
-fn extract_html_element_rule(el: ElementRef<'_>, rule: &FieldRule) -> Option<String> {
-    let selector_raw = rule
-        .selector
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let (sel_part, attr_opt) = split_selector_attr(selector_raw);
-    let target = if sel_part.is_empty() {
-        el
-    } else {
-        let sel = Selector::parse(sel_part).ok()?;
-        el.select(&sel).next()?
+fn extract_html_element_rule(
+    el: ElementRef<'_>,
+    compiled_sel: &CompiledSelector,
+) -> Option<String> {
+    let target = match &compiled_sel.selector {
+        Some(sel) => el.select(sel).next()?,
+        None => el,
     };
-    read_element_value(target, attr_opt)
+    read_element_value(target, compiled_sel.attr.as_deref())
 }
 
-fn extract_html_doc_rule(doc: &Html, rule: &FieldRule) -> Option<String> {
-    let selector_raw = rule
-        .selector
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let (sel_part, attr_opt) = split_selector_attr(selector_raw);
-    let target = if sel_part.is_empty() {
-        doc.root_element()
-    } else {
-        let sel = Selector::parse(sel_part).ok()?;
-        doc.select(&sel).next()?
+fn extract_html_doc_rule(doc: &Html, compiled_sel: &CompiledSelector) -> Option<String> {
+    let target = match &compiled_sel.selector {
+        Some(sel) => doc.select(sel).next()?,
+        None => doc.root_element(),
     };
-    read_element_value(target, attr_opt)
+    read_element_value(target, compiled_sel.attr.as_deref())
 }
 
 fn read_element_value(el: ElementRef<'_>, attr_opt: Option<&str>) -> Option<String> {
