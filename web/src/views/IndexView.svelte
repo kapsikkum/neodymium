@@ -1083,6 +1083,19 @@
 
     <!-- Modern High-Density Borderless-Vertical Table -->
     <div class="modern-table-card">
+      {#if totalPages > 1}
+        <div class="modern-table-top">
+          <span class="mono muted" style="font-size: 13px">Page {page} / {totalPages}</span>
+          <nav class="pager" aria-label="Pagination top">
+            <button type="button" class="btn btn-sm" disabled={page <= 1} onclick={() => goPage(page - 1)}>
+              Previous
+            </button>
+            <button type="button" class="btn btn-sm" disabled={page >= totalPages} onclick={() => goPage(page + 1)}>
+              Next
+            </button>
+          </nav>
+        </div>
+      {/if}
       <div class="table-scroll">
         <table class="modern-table">
           <thead>
@@ -1471,6 +1484,19 @@
 
     <!-- Full-Width 9-Column Classic Underground Scene Table -->
     <section class="scene-table-wrap">
+      {#if totalPages > 1}
+        <div class="scene-table-top mono">
+          <span>PAGE {page}/{totalPages}</span>
+          <div class="scene-pager">
+            <button type="button" class="retro-bracket-btn" disabled={page <= 1} onclick={() => goPage(page - 1)}>
+              [&lt; PREV]
+            </button>
+            <button type="button" class="retro-bracket-btn" disabled={page >= totalPages} onclick={() => goPage(page + 1)}>
+              [NEXT &gt;]
+            </button>
+          </div>
+        </div>
+      {/if}
       <div class="table-scroll">
         <table class="scene-table">
           <thead>
@@ -2281,6 +2307,19 @@
     color: #081c0d;
   }
 
+  .scene-table-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 4px 10px;
+    background: var(--bg-plate);
+    border-bottom: 1px solid var(--border);
+    color: var(--text-secondary);
+    font-size: 13px;
+    flex-wrap: wrap;
+  }
+
   .scene-table-foot {
     display: flex;
     align-items: center;
@@ -2490,6 +2529,17 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
     overflow: hidden;
+  }
+
+  .modern-table-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 12px;
+    background: var(--bg-plate);
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
   }
 
   .modern-table {
