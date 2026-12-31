@@ -75,12 +75,28 @@ jobs:
           tar -C "target/${{ matrix.target }}/release" -czf "${{ matrix.artifact }}.tar.gz" neodymium
           sha256sum "${{ matrix.artifact }}.tar.gz" > "${{ matrix.artifact }}.tar.gz.sha256"
 
+      - name: Install distro packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm zstd
+
+      - name: Build distro packages
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          packaging/build-packages.sh \
+            "target/${{ matrix.target }}/release/neodymium" \
+            "$version" \
+            "${{ matrix.target }}" \
+            "package-out"
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: |
             ${{ matrix.artifact }}.tar.gz
             ${{ matrix.artifact }}.tar.gz.sha256
+            package-out/*
 
   docker:
     name: Publish Multi-Arch Docker Image

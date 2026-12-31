@@ -1,0 +1,37 @@
+[Unit]
+Description=Neodymium BitTorrent DHT crawler and meta-search indexer
+Documentation=https://github.com/kapsikkum/neodymium
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=neodymium
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/neodymium
+EnvironmentFile=-/etc/neodymium/neodymium.env
+Environment=NEODYMIUM_DATA_DIR=/var/lib/neodymium
+ExecStart=/usr/bin/neodymium serve
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+LimitNOFILE=65536
+UMask=0027
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

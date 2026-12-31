@@ -79,6 +79,53 @@ Open `http://localhost:4000` to create the initial admin account and copy your g
 
 See [compose.yaml](compose.yaml) for split-disk mounts (`DB_DIR`, `INDEX_DIR`, `SITES_DIR`, `BACKUP_DIR`), `gluetun` VPN routing, and `flaresolverr` sidecar setup.
 
+## Installation Packages
+
+GitHub Releases publish `x86_64` and `aarch64` builds for:
+
+| Format | Target | Install |
+| --- | --- | --- |
+| `.deb` | Debian, Ubuntu | `sudo apt install ./neodymium_*_amd64.deb` |
+| `.rpm` | Fedora, RHEL, Alma, Rocky, openSUSE | `sudo dnf install ./neodymium-*.rpm` or `sudo zypper install ./neodymium-*.rpm` |
+| `.pkg.tar.zst` | Arch Linux | `sudo pacman -U ./neodymium-*.pkg.tar.zst` |
+| `.tar.gz` | Generic glibc Linux | Extract and place `neodymium` on your `PATH` |
+| Docker image | Multi-arch | `docker pull ghcr.io/kapsikkum/neodymium:latest` |
+
+Distro packages install `/usr/bin/neodymium`, a hardened `neodymium.service` systemd unit, and `/etc/neodymium/neodymium.env` for optional configuration. The service uses a dynamic unprivileged user with persistent state in `/var/lib/neodymium`; enable it with:
+
+```sh
+sudo systemctl enable --now neodymium
+```
+
+Set initial admin credentials or other options in `/etc/neodymium/neodymium.env` before enabling if needed.
+
+## Nix / NixOS
+
+The repository is also a Nix flake providing a binary package, overlay, and NixOS module. Run from source:
+
+```sh
+nix run github:kapsikkum/neodymium
+```
+
+Add the flake to a NixOS configuration:
+
+```nix
+inputs.neodymium.url = "github:kapsikkum/neodymium";
+
+# In your nixosSystem modules:
+{
+  imports = [ inputs.neodymium.nixosModules.default ];
+  services.neodymium = {
+    enable = true;
+    port = 4000;
+    openFirewall = true;
+    # environmentFile = "/run/secrets/neodymium.env";
+  };
+}
+```
+
+The module manages a dedicated `neodymium` user/group, data directory (default `/var/lib/neodymium`), and hardened systemd service. It accepts `bindAddress`, `port`, `dhtBindAddress`, `dhtPort`, `dataDir`, `environmentFile`, and extra `environment` variables.
+
 ## Building from Source
 
 With Nix (`flake.nix`):
@@ -90,6 +137,12 @@ nix develop -c cargo build --release
 ```
 
 Binary output: `target/release/neodymium`.
+
+Or build the packaged binary directly with Nix:
+
+```sh
+nix build .#default
+```
 
 ### UI development
 
