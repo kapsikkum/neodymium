@@ -1,0 +1,69 @@
+slug: btdig
+name: BTDigg
+base_url: https://btdig.com
+enabled: true
+pacing:
+  max_concurrency: 1
+  min_interval_ms: 1200
+  timeout_secs: 20
+request:
+  method: GET
+  url: "{{base_url}}/search?q={{query_encoded}}&order=0"
+response:
+  format: html
+  item_selector: div.one_result
+fields:
+  name:
+    selector: div.torrent_name a
+    transforms:
+      - trim
+  magnet_url:
+    selector: div.torrent_magnet a@href
+    transforms:
+      - trim
+  size_in_bytes:
+    selector: span.torrent_size
+    transforms:
+      - trim
+      - parse_size
+  published_at:
+    selector: span.torrent_age
+    transforms:
+      - trim
+      - replace:
+          from: "개월 전 발견"
+          to: " months"
+      - replace:
+          from: "달 전 발견"
+          to: " months"
+      - replace:
+          from: "년 전 발견"
+          to: " years"
+      - replace:
+          from: "주 전 발견"
+          to: " weeks"
+      - replace:
+          from: "일 전 발견"
+          to: " days"
+      - replace:
+          from: "시간 전 발견"
+          to: " hours"
+      - replace:
+          from: "분 전 발견"
+          to: " minutes"
+      - replace:
+          from: "초 전 발견"
+          to: " seconds"
+      - replace:
+          from: "방금 전 발견"
+          to: " just now"
+      - trim
+      - parse_date: relative
+  canonical_url:
+    selector: div.torrent_name a@href
+    transforms:
+      - trim
+      - url_join
+categories:
+  fallback: 8000
+  map: {}

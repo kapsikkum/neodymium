@@ -24,9 +24,10 @@ fn load_embedded(name: &str) -> String {
 }
 
 #[test]
-fn all_eight_embedded_sites_validate_and_map_valid_categories() {
+fn all_embedded_sites_validate_and_map_valid_categories() {
     let expected = [
         "audiobookbay.yaml",
+        "btdig.yaml",
         "eztv.yaml",
         "nyaa.yaml",
         "oxtorrent.yaml",
@@ -47,7 +48,7 @@ fn all_eight_embedded_sites_validate_and_map_valid_categories() {
             );
         }
     }
-    assert_eq!(EmbeddedSites::iter().count(), 8);
+    assert_eq!(EmbeddedSites::iter().count(), 9);
 }
 
 #[test]
@@ -368,6 +369,84 @@ async fn engine_parses_yts_nested_json_and_tpb_json_fixtures() {
 }
 
 #[tokio::test]
+async fn engine_parses_btdig_html_fixture() {
+    let (store, _dir) = Store::open_temp().expect("temp store");
+    let server = MockServer::start().await;
+    let http = SiteHttpClient::new_allow_private();
+    let pacer = SitePacer::new();
+
+    let html = r#"<html><body>
+      <div class="one_result">
+        <div class="torrent_name"><a href="/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/debian"><b>debian</b>-12-bookworm-collection</a></div>
+        <div><span class="torrent_files">2558</span> files <span class="torrent_size">516.67&nbsp;GB</span><span class="torrent_age">7개월 전 발견</span></div>
+        <div class="torrent_magnet"><div class="fa fa-magnet"><a href="magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&amp;dn=debian-12-bookworm-collection&amp;tr=udp://tracker.openbittorrent.com:80">magnet:?xt=urn:btih:aaaaaaaa...</a></div></div>
+      </div>
+      <div class="one_result">
+        <div class="torrent_name"><a href="/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/ubuntu">Ubuntu 24.04 LTS</a></div>
+        <div><span class="torrent_size">1.50 GB</span><span class="torrent_age">3 days ago</span></div>
+        <div class="torrent_magnet"><div class="fa fa-magnet"><a href="magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&amp;dn=Ubuntu%2024.04%20LTS">magnet:?xt=urn:btih:bbbb...</a></div></div>
+      </div>
+    </body></html>"#;
+
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .and(query_param("q", "debian"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html))
+        .mount(&server)
+        .await;
+
+    let yaml = load_embedded("btdig.yaml")
+        .replace("https://btdig.com", &server.uri())
+        .replace("min_interval_ms: 1200", "min_interval_ms: 0");
+    let def = SiteDefinition::from_yaml(&yaml).expect("btdig valid");
+    let before = chrono::Utc::now().timestamp();
+    let out = execute_site(&def, 9, "debian", &http, &pacer, &store)
+        .await
+        .expect("btdig exec");
+    let after = chrono::Utc::now().timestamp();
+
+    assert_eq!(out.raw_count, 2);
+    assert_eq!(out.torrents.len(), 2);
+    assert!(out.warnings.is_empty());
+
+    let first = &out.torrents[0];
+    assert_eq!(first.name, "debian-12-bookworm-collection");
+    assert_eq!(first.magnet_hash, "a".repeat(40));
+    assert_eq!(
+        first.magnet_url,
+        "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=debian-12-bookworm-collection&tr=udp://tracker.openbittorrent.com:80"
+    );
+    assert_eq!(
+        first.size_in_bytes,
+        (516.67_f64 * 1024_f64.powi(3)).round() as u64
+    );
+    assert_eq!(first.category_id, 8000);
+    assert_eq!(first.seeders, None);
+    assert_eq!(first.leechers, None);
+    let expected_canonical = format!(
+        "{}/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/debian",
+        server.uri()
+    );
+    assert_eq!(
+        first.canonical_url.as_deref(),
+        Some(expected_canonical.as_str())
+    );
+    let seven_months = 7 * 2_592_000;
+    assert!(first.published_at >= before - seven_months);
+    assert!(first.published_at <= after - seven_months);
+
+    let second = &out.torrents[1];
+    assert_eq!(second.name, "Ubuntu 24.04 LTS");
+    assert_eq!(second.magnet_hash, "b".repeat(40));
+    assert_eq!(
+        second.size_in_bytes,
+        (1.5_f64 * 1024_f64.powi(3)).round() as u64
+    );
+    assert!(second.published_at >= before - 3 * 86_400);
+    assert!(second.published_at <= after - 3 * 86_400);
+}
+
+#[tokio::test]
 async fn engine_parses_nyaa_namespaced_rss_fixture() {
     let (store, _dir) = Store::open_temp().expect("temp store");
     let server = MockServer::start().await;
@@ -574,7 +653,7 @@ fn registry_syncs_builtins_preserves_edits_and_hot_reloads_disk() {
     let sites_dir = TempDir::new().expect("sites dir");
 
     let reg = SiteRegistry::open(store.clone(), sites_dir.path().to_path_buf()).expect("open");
-    assert_eq!(reg.list_definitions().len(), 8);
+    assert_eq!(reg.list_definitions().len(), 9);
 
     // Disable & edit a builtin.
     reg.set_enabled("yts", false).expect("disable yts");
@@ -589,12 +668,12 @@ fn registry_syncs_builtins_preserves_edits_and_hot_reloads_disk() {
         .replace("name: The Pirate Bay", "name: Custom JSON");
     std::fs::write(sites_dir.path().join("custom_json.yaml"), &custom_yaml).expect("write");
     let count = reg.reload_from_disk().expect("reload");
-    assert_eq!(count, 9);
+    assert_eq!(count, 10);
     assert!(reg.get_definition("custom_json").is_some());
 
     // Reopen registry: builtin edit & enabled flag must persist.
     let reg2 = SiteRegistry::open(store, sites_dir.path().to_path_buf()).expect("reopen");
-    assert_eq!(reg2.list_definitions().len(), 9);
+    assert_eq!(reg2.list_definitions().len(), 10);
     assert_eq!(reg2.get_definition("yts").expect("yts").name, "YTS Custom");
     assert!(!reg2.get_definition("yts").expect("yts").enabled);
 

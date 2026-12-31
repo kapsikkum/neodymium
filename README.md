@@ -17,7 +17,7 @@ Built for small footprint (~24 MB binary, ~17 MiB idle RSS), fast full-text sear
   - Crash-safe `outbox` keyspace + batched Tantivy committer; all blocking storage calls run off the Tokio async runtime via `spawn_blocking`.
   - Independent disk paths (`DB_DIR`, `INDEX_DIR`, `SITES_DIR`, `BACKUP_DIR`) plus online & CLI `.ndbak.gz` backup, restore, and standalone Tantivy `reindex`.
 - **Dynamic YAML Site Definitions (`sites/*.yaml`)**:
-  - Ships with 8 built-in definitions (The Pirate Bay, YTS, EZTV, Nyaa.si, Sukebei, TorrentDownloads, AudioBookBay, OxTorrent) supporting `json`, `rss`, and `html` (with paced/capped detail-page follow).
+  - Ships with 9 built-in definitions (The Pirate Bay, YTS, EZTV, Nyaa.si, Sukebei, TorrentDownloads, AudioBookBay, OxTorrent, BTDigg) supporting `json`, `rss`, and `html` (with paced/capped detail-page follow).
   - Add, edit, hot-reload, enable/disable, and live dry-run test site definitions from the Admin UI without recompiling.
   - Optional per-site `proxy` and `flaresolverr` hooks, per-site pacing, zero retries, SSRF IP filtering, and on-demand-only search (never polled on timers).
 - **Router-Safe BitTorrent DHT Crawler (Off by Default)**:

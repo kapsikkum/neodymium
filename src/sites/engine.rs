@@ -5,7 +5,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
-use scraper::{ElementRef, Html, Selector};
+use scraper::{ElementRef, Html, Node, Selector};
 use serde_json::Value;
 use url::Url;
 
@@ -755,8 +755,76 @@ fn extract_html_doc_rule(doc: &Html, rule: &FieldRule) -> Option<String> {
 fn read_element_value(el: ElementRef<'_>, attr_opt: Option<&str>) -> Option<String> {
     match attr_opt {
         Some(attr) => el.value().attr(attr).map(ToString::to_string),
-        None => Some(el.text().collect::<Vec<_>>().join(" ")),
+        None => {
+            let mut out = String::new();
+            let mut stack: Vec<_> = el.children().rev().collect();
+            while let Some(node) = stack.pop() {
+                match node.value() {
+                    Node::Text(text) => out.push_str(&text.text),
+                    Node::Element(element) => {
+                        let name = element.name();
+                        if name == "br" {
+                            if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                                out.push(' ');
+                            }
+                            continue;
+                        }
+                        if is_block_html_element(name)
+                            && !out.is_empty()
+                            && !out.ends_with(char::is_whitespace)
+                        {
+                            out.push(' ');
+                        }
+                        stack.extend(node.children().rev());
+                    }
+                    _ => {}
+                }
+            }
+            Some(out)
+        }
     }
+}
+
+fn is_block_html_element(name: &str) -> bool {
+    matches!(
+        name,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hr"
+            | "li"
+            | "main"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "table"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "tr"
+            | "ul"
+    )
 }
 
 fn apply_transforms(
