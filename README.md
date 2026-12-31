@@ -1,37 +1,71 @@
-# Neodymium
+<p align="center">
+  <img src="web/public/favicon.svg" width="128" height="128" alt="Neodymium logo">
+</p>
 
-[![CI](https://github.com/kapsikkum/neodymium/actions/workflows/ci.yml/badge.svg)](https://github.com/kapsikkum/neodymium/actions/workflows/ci.yml)
+<h1 align="center">Neodymium</h1>
+
+<p align="center">
+  <strong>Self-hosted, single-binary pure-Rust BitTorrent DHT crawler, multi-site meta-search indexer, and Torznab server.</strong><br>
+  Fast full-text search, router-safe DHT crawling, dedicated Fresh releases, and a crisp four-theme UI.
+</p>
+
+<p align="center">
+  <a href="https://github.com/kapsikkum/neodymium/actions/workflows/ci.yml"><img src="https://github.com/kapsikkum/neodymium/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+</p>
 
 > [!WARNING]
 > **Work in Progress (WIP)** — Neodymium is under active early development. Storage formats, YAML site schemas, UI themes, and APIs may change before `v1.0`.
 
-Self-hosted, single-binary pure-Rust BitTorrent DHT crawler, multi-site meta-search indexer, and Torznab server inspired by [Magnetissimo](https://github.com/sergiotapia/magnetissimo).
+Inspired by [Magnetissimo](https://github.com/sergiotapia/magnetissimo), Neodymium is built for a small footprint (~24 MB binary, ~17 MiB idle RSS), fast local search, declarative YAML site definitions, and Prowlarr/*arr integration.
 
-Built for small footprint (~24 MB binary, ~17 MiB idle RSS), fast full-text search, router-safe DHT crawling, declarative YAML torrent site definitions, and Prowlarr/*arr integration.
+## Screenshots
 
-## Highlights
+<table>
+  <tr>
+    <td width="50%"><a href="docs/screenshots/browse-metalheart.png"><img src="docs/screenshots/browse-metalheart.png" alt="Browse view in the Metalheart theme" width="100%"></a></td>
+    <td width="50%"><a href="docs/screenshots/fresh-modern-dark.png"><img src="docs/screenshots/fresh-modern-dark.png" alt="Fresh releases feed in the Modern Dark theme" width="100%"></a></td>
+  </tr>
+  <tr>
+    <td width="50%"><a href="docs/screenshots/dht-metalheart.png"><img src="docs/screenshots/dht-metalheart.png" alt="DHT Control Deck with two-minute traffic graph" width="100%"></a></td>
+    <td width="50%"><a href="docs/screenshots/warning-modern-light.png"><img src="docs/screenshots/warning-modern-light.png" alt="Potential virus warning on a torrent detail page in Modern Light" width="100%"></a></td>
+  </tr>
+</table>
 
-- **100% Pure-Rust Storage & Search (`fjall` v3 + `tantivy`)**:
-  - `fjall` v3 LSM-tree (`DB_DIR`) is the single source of truth with LZ4 compression and key-value separation on `torrents` so multi-file manifests stay in blob files.
-  - Skinny `tantivy` search index (`INDEX_DIR`) with dual word + 3-gram tokenizers (`spider-man` matches `Spider.Man.2002`, `toy story 4` matches `4`, CJK substring matching, searches inside names, descriptions, and DHT file trees) and BM25 + seeder-boost ranking.
-  - Crash-safe `outbox` keyspace + batched Tantivy committer; all blocking storage calls run off the Tokio async runtime via `spawn_blocking`.
-  - Independent disk paths (`DB_DIR`, `INDEX_DIR`, `SITES_DIR`, `BACKUP_DIR`) plus online & CLI `.ndbak.gz` backup, restore, and standalone Tantivy `reindex`.
-- **Dynamic YAML Site Definitions (`sites/*.yaml`)**:
-  - Ships with 9 built-in definitions (The Pirate Bay, YTS, EZTV, Nyaa.si, Sukebei, TorrentDownloads, AudioBookBay, OxTorrent, BTDigg) supporting `json`, `rss`, and `html` (with paced/capped detail-page follow).
-  - Add, edit, hot-reload, enable/disable, and live dry-run test site definitions from the Admin UI without recompiling.
-  - Optional per-site `proxy` and `flaresolverr` hooks, per-site pacing, zero retries, SSRF IP filtering, and on-demand-only search (never polled on timers).
-- **Router-Safe BitTorrent DHT Crawler (Off by Default)**:
-  - Pure-Rust BEP 3/5/9/10/27/33/43/51 implementation (`ro: 1` read-only node — zero port forwarding needed).
-  - Single global UDP token bucket, `SO_LINGER(0)` TCP resets, fetch-queue backpressure, bogon/RFC1918 peer IP blocklist, bounded bencode & SHA-1 verified BEP 9 metadata, BEP 27 private rejection, CSAM + custom admin keyword blocklist, and rolling 2-minute router conntrack telemetry.
-  - View logging (`view_count`, `last_viewed_at`, `last_scraped_at`, `event_log`), stale-on-view refresh, on-demand swarm/metadata refresh, and admin editing.
-- **Torznab & Magnetissimo JSON APIs**:
-  - Full Newznab/Torznab XML at `GET /api` (and `/api/torznab`) for **Prowlarr** (Generic Torznab), Sonarr, Radarr, Lidarr, Readarr/Chaptarr/Bookshelf, Listenarr, and LazyLibrarian.
+## Features
+
+- **Browse & Fresh search**:
+  - Full-text search with dual-tokenizer matching (`spider-man` matches `Spider.Man.2002`, `toy story 4` matches `4`, plus CJK substring search), BM25 relevance, and seeder-boosted ranking.
+  - Filters for category, source, names-only, size, seeders, and age; sortable columns; keyboard navigation (`j`/`k`/`Enter`/`c`); copy and open magnet links.
+  - Dedicated **Fresh** feed at `/fresh` with `1h`, `6h`, `24h`, and `7d` windows, windowed category counts ranked by activity, and subcategory drill-down.
+  - Indexed DHT results are included by default in Browse, Fresh, and searches; explicit source filters still let you narrow to a single source.
+  - Visible-tab auto-refresh every 60 seconds and on tab return, preserving submitted filters, page, unsent drafts, and selected row.
+  - Top and bottom page controls in both Browse and Fresh.
+- **Potential-virus indicators**:
+  - Single-pass filename and manifest heuristics flag risky torrents without scanning file contents or making extra network/DB calls.
+  - Detects executables, scripts, installers, shortcuts, and libraries inside media torrents; double extensions like `Movie.mkv.exe`; hidden Unicode direction controls; macro-enabled Office documents; and suspicious codec/password lure files.
+  - Red pixel-skull marker appears in listing tables with a `Potential virus` tooltip; torrent detail pages show the flagged files and reasons, and admins can edit metadata from the top-right dossier actions.
+- **DHT Control Deck**:
+  - Pure-Rust BEP 3/5/9/10/27/33/43/51 crawler (off by default) with read-only `ro: 1` mode, single global UDP token bucket, backpressure, bogon/RFC1918 peer filtering, SHA-1 verified metadata, CSAM/custom keyword blocking, and rolling 2-minute router conntrack telemetry.
+  - Power toggle, Off/Gentle/Normal/Max/Custom presets with remembered selection across disable and re-enable, router threshold gauge, detailed statistics, and a Y2K-style 2-minute bandwidth/packets graph backed by recent crawler samples.
+  - Stale-on-view refresh, on-demand swarm/metadata refresh, and a searchable latest-discoveries table.
+- **Dynamic YAML site definitions (`sites/*.yaml`)**:
+  - Ships with **9 built-in providers**: The Pirate Bay, YTS, EZTV, Nyaa.si, Sukebei, TorrentDownloads, AudioBookBay, OxTorrent, and BTDigg.
+  - Supports `json`, `rss`, and `html` responses, including paced/capped detail-page follow and HTML highlight-safe text extraction.
+  - Add, edit, hot-reload, enable/disable, and dry-run test definitions from the Admin UI without recompiling.
+  - Per-site pacing, optional proxy/FlareSolverr routing, zero retries, SSRF IP filtering, and on-demand-only remote search.
+- **100% pure-Rust storage & search (`fjall` v3 + `tantivy`)**:
+  - `fjall` v3 LSM-tree database with LZ4 compression and key-value separation for multi-file manifests.
+  - Skinny `tantivy` index with word + 3-gram tokenizers, fast fields for categories/sources, and crash-safe outbox commits.
+  - Independent disk paths (`DB_DIR`, `INDEX_DIR`, `SITES_DIR`, `BACKUP_DIR`) plus online and CLI `.ndbak.gz` backup, restore, and standalone index rebuild.
+- **APIs**:
+  - Full Newznab/Torznab XML at `GET /api` and `/api/torznab` for Prowlarr, Sonarr, Radarr, Lidarr, Readarr/Chaptarr/Bookshelf, Listenarr, and LazyLibrarian.
   - Magnetissimo-compatible JSON API at `GET /api/latest` and `GET /api/search/{term}`.
-- **Private-by-Default Security**:
-  - `#![forbid(unsafe_code)]`, first-run `/setup` wizard (or env bootstrap), Argon2id password hashing, hashed `HttpOnly` sessions + CSRF tokens, login rate limiting, scoped API keys (`torznab`, `json_read`, `admin`), and strict CSP (`script-src 'self'`).
-- **Embedded Svelte 5 UI (4 Themes)**:
-  - `metalheart` *(default)* & `aluminum`: Y2K `fiBlack3D` / `AcidTech` brushed-steel scene tracker with live source/category counts, 9-column bordered table, and live Pre/DHT wire.
-  - `modern-dark` & `modern-light`: Clean flat contemporary sidebar high-density tracker.
+- **Private-by-default security**:
+  - `#![forbid(unsafe_code)]`, first-run `/setup` wizard or env bootstrap, Argon2id password hashing, hashed `HttpOnly` sessions, CSRF tokens, login rate limiting, scoped API keys (`torznab`, `json_read`, `admin`), and strict CSP.
+- **Embedded Svelte 5 UI**:
+  - Four themes: `metalheart` *(default)* and `aluminum` as Y2K `fiBlack3D`/`AcidTech` brushed-steel trackers, plus flat `modern-dark` and `modern-light` sidebars.
+  - Matches the brand mark in the favicon, read-friendly type sizing, crisp retro text rendering, and responsive layouts for desktop and mobile.
 
 ## Quickstart (Docker Compose)
 
