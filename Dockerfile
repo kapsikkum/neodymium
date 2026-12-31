@@ -1,4 +1,4 @@
-FROM node:22-slim AS web-builder
+FROM node:26-slim AS web-builder
 RUN corepack enable && corepack prepare pnpm@12 --activate
 WORKDIR /app/web
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
